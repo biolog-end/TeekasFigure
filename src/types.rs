@@ -1,4 +1,4 @@
-// Core data types: CandidateParams, PlacedShape, GenerationState, StepResult, ShapeLayer, EvalUniforms
+// Core data types: CandidateParams, GenerationState, StepResult, ShapeLayer, EvalUniforms
 
 /// GPU-compatible candidate shape parameters.
 /// Each candidate represents a proposed shape placement with position, rotation, scale, and color.
@@ -46,17 +46,12 @@ pub struct CandidateParams {
     /// original-color mode and only evolved when `evolve_brightness` is enabled;
     /// otherwise stays 1.0.
     pub brightness_scale: f32,
-    /// Padding to keep the struct at 64 bytes (multiple of 16) for GPU buffer packing.
-    pub _padding: [f32; 2],
-}
-
-/// A shape that has been placed on the canvas, with tracking for temporal coherence in video mode.
-#[derive(Clone, Debug)]
-pub struct PlacedShape {
-    /// The parameters used to render this shape
-    pub params: CandidateParams,
-    /// The centroid position from the previous frame, used for displacement penalty calculation
-    pub prev_centroid: (f32, f32),
+    /// 1-based layer of the shape being scored against the cover map; 0 scores
+    /// every pixel. Read only by the evaluation shader.
+    pub cover_layer: f32,
+    /// Two-tone brushes (`use_original_color` = 2): the pattern layer's color
+    /// as 0xRRGGBB; the body layer takes (r, g, b).
+    pub pattern_color: u32,
 }
 
 /// The current state of the generation process.
@@ -108,5 +103,7 @@ pub struct EvalUniforms {
     pub displacement_weight: f32,
     /// Zero keeps RGB scoring; otherwise the relative BT.709 luma weight.
     pub luma_weight: f32,
-    pub _padding: [u32; 2],
+    /// Nonzero: the solving pass also picks the opacity of tinted brushes.
+    pub solve_alpha: u32,
+    pub _padding: u32,
 }

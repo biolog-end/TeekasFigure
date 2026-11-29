@@ -126,6 +126,20 @@ impl GenerationView {
                     {
                         generation.snapshot();
                     }
+                    // The UI's Pause button sets this before setting `paused`,
+                    // so the worker handles it before it goes to sleep. The
+                    // method sets `paused = true` itself once encoding is done
+                    // (or fails), so pause always eventually takes effect.
+                    if generation
+                        .gpu
+                        .control
+                        .partial_video_requested
+                        .swap(false, Ordering::Relaxed)
+                    {
+                        generation.save_partial_video_and_scene_snapshot(&window);
+                        *published.lock().unwrap() = generation.overlay.clone();
+                        continue;
+                    }
                     generation.run_generation_step(&window);
                     generation.overlay.placed_shapes = generation
                         .video_pipeline
@@ -222,18 +236,19 @@ impl GenerationView {
                     if ui.small_button(lang.t("Hide · H", "Скрыть · H")).clicked() { self.panel_visible = false; }
                 });
                 ui.label(&self.source_name);
-                ui.label(format!("{}: {}", lang.t("Shapes", "Фигур"), self.overlay.placed_shapes));
+                stat_row(ui, lang.t("Shapes", "Фигур"), self.overlay.placed_shapes.to_string());
                 let current = control.search_generation.load(Ordering::Relaxed);
                 let total = control.search_total.load(Ordering::Relaxed).max(1);
                 ui.add(egui::ProgressBar::new(current as f32 / total as f32).text(format!("{}: {current} / {total}", lang.t("Current search", "Текущий поиск"))));
                 ui.small(lang.t("One search places at most one shape. The last pass evaluates the final offspring.", "Один поиск добавляет не более одной фигуры. Последний проход оценивает итоговое поколение."));
                 let rejected = control.rejections.load(Ordering::Relaxed);
-                ui.label(format!("{}: {rejected} / {}", lang.t("Rejected searches in a row", "Отклонено поисков подряд"), self.settings.max_rejections));
+                stat_row(ui, lang.t("Rejected searches in a row", "Отклонено поисков подряд"), format!("{rejected} / {}", self.settings.max_rejections));
+                // Every search starts with no best yet; the row stays so nothing below moves.
                 let best = f32::from_bits(control.best_score.load(Ordering::Relaxed));
-                if best.is_finite() {
-                    ui.label(format!("{}: {best:.3}", lang.t("Best delta (negative improves)", "Лучшее изменение ошибки (минус — улучшение)")));
-                    if self.settings.use_min_improvement { ui.label(format!("{}: {:.3}",lang.t("Acceptance threshold", "Порог принятия"),self.settings.min_improvement)); }
-                }
+                stat_row(ui, lang.t("Best delta (negative improves)", "Лучшее изменение ошибки (минус — улучшение)"), if best.is_finite() { format!("{best:.3}") } else { "—".into() });
+                if self.settings.use_min_improvement { stat_row(ui, lang.t("Acceptance threshold", "Порог принятия"), format!("{:.3}", self.settings.min_improvement)); }
+                ui.separator();
+                self.brush_rows(ui);
                 ui.separator();
                 ui.label(format!("GPU: {active_gpu}"));
                 let percent = |v: Option<f64>| {
@@ -244,49 +259,46 @@ impl GenerationView {
                     v.map(|n| format!("{:.0} MiB", n as f64 / 1048576.0))
                         .unwrap_or_else(|| lang.t("unavailable", "нет данных").into())
                 };
-                ui.label(format!(
-                    "CPU: {} · RAM: {}",
-                    percent(metrics.cpu_percent),
-                    mib(metrics.ram_bytes)
-                ));
-                ui.label(format!(
-                    "{}: {}",
+                stat_row(ui, "CPU", percent(metrics.cpu_percent));
+                stat_row(ui, "RAM", mib(metrics.ram_bytes));
+                stat_row(
+                    ui,
                     lang.t(
                         "GPU process (busiest engine)",
                         "GPU приложения (самый занятый движок)"
                     ),
-                    percent(metrics.gpu_percent)
-                ))
+                    percent(metrics.gpu_percent),
+                )
                 .on_hover_text(&metrics.gpu_engine);
-                ui.label(format!(
-                    "{}: {}",
+                stat_row(
+                    ui,
                     lang.t(
                         "Process dedicated GPU memory",
                         "Выделенная GPU-память приложения"
                     ),
-                    mib(metrics.gpu_memory_bytes)
-                ));
-                ui.label(format!(
-                    "{}: {:.0}",
+                    mib(metrics.gpu_memory_bytes),
+                );
+                stat_row(
+                    ui,
                     lang.t("Candidates / second", "Кандидатов / секунду"),
-                    self.rate
-                ));
-                ui.label(format!(
-                    "{}: {:.1}%",
+                    format!("{:.0}", self.rate),
+                );
+                stat_row(
+                    ui,
                     lang.t(
                         "Time in GPU evaluation + transfers + wait",
                         "Время на GPU-оценку + передачу + ожидание"
                     ),
-                    self.evaluation_percent
-                ));
-                ui.label(format!(
-                    "{}: {}",
+                    format!("{:.1}%", self.evaluation_percent),
+                );
+                stat_row(
+                    ui,
                     lang.t(
                         "Evolution generations evaluated (total)",
                         "Вычислено поколений (всего)"
                     ),
-                    control.generations.load(Ordering::Relaxed)
-                ));
+                    control.generations.load(Ordering::Relaxed).to_string(),
+                );
                 ui.small(lang.t(
                     "OS counters: once per second. Evaluation time is not GPU utilization.",
                     "Системные счётчики: раз в секунду. Время оценки — не загрузка GPU.",
@@ -295,18 +307,39 @@ impl GenerationView {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     let paused = control.paused.load(Ordering::Relaxed);
+                    let (pause, resume) = (lang.t("Pause", "Пауза"), lang.t("Resume", "Продолжить"));
+                    // Sized for the longer caption, so toggling never rewraps the row.
+                    let width = [pause, resume]
+                        .map(|text| {
+                            ui.fonts(|f| f.layout_no_wrap(text.into(), egui::TextStyle::Button.resolve(ui.style()), egui::Color32::WHITE).size().x)
+                        })
+                        .into_iter()
+                        .fold(0.0, f32::max)
+                        + 2.0 * ui.spacing().button_padding.x;
                     if ui
                         .add_enabled(
                             !self.worker.is_finished(),
-                            egui::Button::new(if paused {
-                                lang.t("Resume", "Продолжить")
-                            } else {
-                                lang.t("Pause", "Пауза")
-                            }),
+                            egui::Button::new(if paused { resume } else { pause })
+                                .min_size(egui::vec2(width, 0.0)),
                         )
                         .clicked()
                     {
-                        control.paused.store(!paused, Ordering::Relaxed);
+                        if paused {
+                            // Resume is instant: nothing to encode first.
+                            control.paused.store(false, Ordering::Relaxed);
+                        } else if self.overlay.is_video {
+                            // Pause-on-video asks the worker to make a partial
+                            // MP4 (and a scene snapshot when `export_scene` is
+                            // on) from everything committed so far, then
+                            // auto-pause. The worker clears the flag; the
+                            // paused state is set by the worker once encoding
+                            // is done so progress isn't frozen mid-ffmpeg.
+                            control
+                                .partial_video_requested
+                                .store(true, Ordering::Relaxed);
+                        } else {
+                            control.paused.store(true, Ordering::Relaxed);
+                        }
                     }
                     if ui.button(lang.t("Snapshot", "Снимок")).clicked() {
                         self.snapshot();
@@ -325,7 +358,61 @@ impl GenerationView {
                 }
             });
     }
+
+    /// The brush report block: a row per loaded brush up to `SHOWN_BRUSHES`,
+    /// then one for the rest, so its height stays the same for the whole run.
+    fn brush_rows(&self, ui: &mut egui::Ui) {
+        const SHOWN_BRUSHES: usize = 6;
+        let lang = self.overlay.language;
+        ui.label(lang.t("Brushes: shapes · visible share", "Кисти: фигур · видимая доля"));
+        if self.overlay.is_video {
+            ui.small(lang.t(
+                "Per keyframe on average, over all keyframes so far.",
+                "В среднем на кадр, по всем готовым кадрам.",
+            ));
+        }
+        let value = |shapes: f64, share: f64| {
+            let shapes = if self.overlay.is_video { format!("{shapes:.1}") } else { format!("{shapes:.0}") };
+            format!("{shapes} · {:.1}%", share * 100.0)
+        };
+        let rows = &self.overlay.brushes;
+        for i in 0..self.overlay.brush_kinds.min(SHOWN_BRUSHES) {
+            match rows.get(i) {
+                Some(row) => stat_row(ui, &row.name, value(row.shapes, row.share)),
+                None => stat_row(ui, "", String::new()),
+            };
+        }
+        if self.overlay.brush_kinds > SHOWN_BRUSHES {
+            let rest = rows.get(SHOWN_BRUSHES..).unwrap_or_default();
+            stat_row(
+                ui,
+                lang.t("Others", "Остальные"),
+                value(rest.iter().fold(0.0, |s, r| s + r.shapes), rest.iter().fold(0.0, |s, r| s + r.share)),
+            );
+        }
+    }
 }
+/// Width of the progress panel's value column.
+const VALUE_WIDTH: f32 = 104.0;
+
+/// A panel row: the label wraps beside a fixed-width value column, so a
+/// changing value never rewraps it and moves the rows below.
+fn stat_row(ui: &mut egui::Ui, label: &str, value: String) -> egui::Response {
+    ui.horizontal_top(|ui| {
+        let width = (ui.available_width() - VALUE_WIDTH - ui.spacing().item_spacing.x).max(0.0);
+        ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
+            ui.set_min_width(width);
+            ui.add(egui::Label::new(label).wrap());
+        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(VALUE_WIDTH, 0.0),
+            egui::Layout::right_to_left(egui::Align::Min),
+            |ui| ui.add(egui::Label::new(value).extend()),
+        );
+    })
+    .response
+}
+
 impl Drop for GenerationView {
     fn drop(&mut self) {
         self.gpu.control.cancelled.store(true, Ordering::Relaxed);
@@ -348,6 +435,20 @@ pub struct GenerationContext {
     output_frame_index: u64,
     scene_writer: Option<io::scene::SceneWriter>,
     image_scene_shapes: Vec<(u64, crate::types::CandidateParams)>,
+    /// Per-brush alpha masks for the visibility scans of `efficient_figure_usage`
+    /// and the brush report. Built once so the scans touch only CPU.
+    shape_masks: Vec<crate::algorithm::visibility::AlphaMask>,
+    /// The image's current canvas, or every video keyframe so far.
+    brush_tally: io::brush_report::BrushTally,
+    brush_report_at: Instant,
+    /// Vanilla color variants of the loaded mobs, for every frame's generator.
+    variants: Option<Arc<crate::algorithm::brush_variants::BrushVariants>>,
+    /// Brush pick weights by color, for every frame's generator.
+    color_prior: Option<Arc<crate::algorithm::color_prior::ColorPrior>>,
+    /// Look-alike brushes a child may swap to, for every frame's generator.
+    similar: Option<Arc<Vec<Vec<u32>>>>,
+    /// Weights every keyframe's error by where a viewer looks.
+    importance: Option<crate::algorithm::importance::ImportanceModel>,
     /// Captured (downscaled) frames for the image-mode progress GIF.
     gif_frames: Vec<image::RgbaImage>,
     /// Placed-shape count at which the next GIF frame should be captured.
@@ -651,12 +752,65 @@ impl App {
         if let Some(error) = validation.or(memory) {
             return Err(AppError::GpuInit(error.to_string()));
         }
-        let gpu = Arc::new(gpu_result?);
+        let mut gpu = gpu_result?;
+        let use_grid = settings.grid_search
+            && !settings.use_original_colors
+            && shapes.len() <= crate::algorithm::grid_search::MAX_BRUSHES;
+        if settings.grid_search && !use_grid {
+            log::info!(
+                "Grid search needs at most {} tinted brushes; using the evolution",
+                crate::algorithm::grid_search::MAX_BRUSHES
+            );
+        }
+        // New tinted shapes take the color (and, with evolving opacity, the
+        // alpha) that fits the target best under them; the grid relies on it.
+        gpu.solve_colors = !settings.use_original_colors;
+        let gpu = Arc::new(gpu);
 
         // 5. Algorithm components.
-        let climber = HillClimber::new();
-        let generator = CandidateGenerator::new(settings.clone(), target_data, target_size);
-        let overlay = OverlayState::with_language(settings.max_shapes, is_video, language);
+        let mut climber = HillClimber::new();
+        climber.use_grid = use_grid;
+        let variants =
+            crate::algorithm::brush_variants::BrushVariants::load(&shape_sources, &shapes, &settings);
+        let mut generator = CandidateGenerator::new(settings.clone(), target_data, target_size);
+        generator.set_variants(variants.clone());
+        let luma_weight = if settings.perceptual_scoring { settings.luma_weight } else { 0.0 };
+        let color_prior = settings.use_original_colors.then(|| {
+            Arc::new(crate::algorithm::color_prior::ColorPrior::new(
+                &shapes,
+                luma_weight,
+                crate::algorithm::color_prior::TAU,
+                crate::algorithm::color_prior::FLOOR,
+            ))
+        });
+        let similar = Some(Arc::new(crate::algorithm::similar_brushes::similar_brushes(
+            &shapes,
+            settings.use_original_colors,
+            luma_weight,
+            crate::algorithm::similar_brushes::COUNT,
+            |i| variants.as_ref().map_or(i, |v| v.group_of(i as u32)),
+        )));
+        generator.set_color_prior(color_prior.clone());
+        generator.set_similar(similar.clone());
+        let mut overlay = OverlayState::with_language(settings.max_shapes, is_video, language);
+        let mut importance = None;
+        if settings.importance_map {
+            let models = self.base_dir.join("models");
+            match crate::algorithm::importance::ImportanceModel::load(&models, target_size, is_video) {
+                Ok(model) => importance = Some(model),
+                Err(error) => {
+                    log::warn!("Importance map unavailable: {error}");
+                    overlay.add_notification(
+                        language.t("Importance map unavailable (models/ folder)", "Карта важности недоступна (папка models/)").to_string(),
+                        8.0,
+                        true,
+                    );
+                }
+            }
+        }
+        apply_importance(&mut importance, &gpu, &mut generator);
+        let brush_tally = io::brush_report::BrushTally::new(&shape_sources);
+        overlay.brush_kinds = brush_tally.len();
 
         let scene_writer = if settings.export_scene {
             let fps = video_decoder
@@ -686,15 +840,23 @@ impl App {
             source_path: media_path.clone(),
             output_folder: self.output_folder.clone(),
             auto_saved: false,
-            video_pipeline: if is_video {
-                Some(crate::algorithm::VideoPipeline::new())
-            } else {
-                None
-            },
+            video_pipeline: is_video.then(|| {
+                let mut pipeline = crate::algorithm::VideoPipeline::new();
+                pipeline.use_grid = use_grid;
+                pipeline.use_flow = true;
+                pipeline
+            }),
             video_decoder,
             output_frame_index: 0,
             scene_writer,
             image_scene_shapes: Vec::new(),
+            shape_masks: crate::algorithm::visibility::build_masks(&shapes, settings.shape_resolution),
+            brush_tally,
+            brush_report_at: Instant::now(),
+            variants,
+            color_prior,
+            similar,
+            importance,
             gif_frames: Vec::new(),
             // Spread ~gif_frames captures across the placement process. Only
             // collect for image mode when the toggle is on.
@@ -932,6 +1094,10 @@ impl GenerationContext {
             if slice_started.elapsed().as_millis() >= 20 && attempts > 0 {
                 break;
             }
+            match &self.video_pipeline {
+                Some(pipeline) => pipeline.limit_dyed(&mut self.generator),
+                None => self.generator.limit_dyed(self.image_scene_shapes.iter().map(|(_, p)| p)),
+            }
             let result = self
                 .climber
                 .step(&self.gpu, &mut self.generator, &self.settings);
@@ -945,7 +1111,9 @@ impl GenerationContext {
                     accepted_count += 1;
                     if let Some(ref mut pipeline) = self.video_pipeline {
                         pipeline.record_placed_shape(candidate);
-                    } else if self.scene_writer.is_some() {
+                    } else {
+                        // The brush report, pruning, scene export and the
+                        // recolored-mob limit all read the shape list.
                         self.image_scene_shapes
                             .push((self.image_scene_shapes.len() as u64, candidate));
                     }
@@ -972,6 +1140,30 @@ impl GenerationContext {
         }
 
         self.maybe_capture_gif_frame();
+        if self.video_pipeline.is_none() && self.brush_report_at.elapsed() >= Duration::from_secs(1) {
+            self.count_image_brushes();
+        }
+    }
+
+    /// The brush report of the image's current canvas.
+    fn count_image_brushes(&mut self) {
+        let shapes: Vec<_> = self.image_scene_shapes.iter().map(|(_, p)| *p).collect();
+        self.brush_tally.clear();
+        self.brush_tally.add_frame(self.gpu.canvas_size, &self.shape_masks, &shapes);
+        self.overlay.brushes = self.brush_tally.rows();
+        self.brush_report_at = Instant::now();
+    }
+
+    /// Writes `<source>_brushes.txt` next to the result.
+    fn save_brush_report(&mut self) {
+        let stem = self.source_path.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+        let path = self.output_folder.join(format!("{stem}_brushes.txt"));
+        let source = self.source_path.file_name().unwrap_or_default().to_string_lossy();
+        if let Err(e) = self.brush_tally.save(&path, &source, self.overlay.language, self.overlay.is_video) {
+            log::error!("Brush report failed: {e}");
+            self.overlay
+                .add_notification(format!("Brush report failed: {e}"), 15.0, true);
+        }
     }
 
     /// Capture a downscaled canvas frame for the progress GIF when the next
@@ -1020,8 +1212,23 @@ impl GenerationContext {
             return;
         }
 
+        // Prune fully covered shapes before persisting anything: the saved PNG,
+        // the scene.json and the progress GIF all pick up the pruned-and-regrown
+        // state, so a Minecraft export never ships mobs that nothing can see.
+        if self.settings.efficient_figure_usage {
+            let removed = self.prune_image_shapes_and_regrow(3);
+            if removed > 0 {
+                log::info!(
+                    "efficient_figure_usage: pruned {} hidden shape(s) before image save",
+                    removed
+                );
+            }
+        }
+
         self.auto_saved = true;
         window.set_title("TeekasFigure - Completed");
+        self.count_image_brushes();
+        self.save_brush_report();
 
         let filename = io::output::completion_filename(&self.source_path);
         match io::output::save_canvas_png(&self.gpu, &self.output_folder, &filename) {
@@ -1048,6 +1255,83 @@ impl GenerationContext {
         }
         self.finish_scene();
         self.save_progress_gif_if_enabled();
+    }
+
+    /// Image-mode counterpart of `VideoPipeline::prune_hidden_and_regrow`.
+    /// After the hill climber has filled the canvas, drop shapes that are
+    /// fully covered by later shapes and evolve new ones to take their slots,
+    /// repeating until stable or `max_passes` passes have run. Returns the
+    /// total number of shapes removed across all passes.
+    fn prune_image_shapes_and_regrow(&mut self, max_passes: u32) -> u32 {
+        use crate::algorithm::hill_climber::evolve_best_candidate;
+        use crate::algorithm::visibility::find_hidden_shapes;
+        use rand::rngs::SmallRng;
+        use rand::SeedableRng;
+
+        let mut rng = SmallRng::from_entropy();
+        let mut total_removed: u32 = 0;
+
+        for _pass in 0..max_passes {
+            if !self.gpu.control.checkpoint() {
+                break;
+            }
+            let params: Vec<_> = self
+                .image_scene_shapes
+                .iter()
+                .map(|(_, p)| *p)
+                .collect();
+            let hidden = find_hidden_shapes(
+                self.gpu.canvas_size,
+                &self.shape_masks,
+                &params,
+                4,
+            );
+            if hidden.is_empty() {
+                break;
+            }
+            // Hidden indices are top-to-bottom, so removing in that order never
+            // shifts the earlier ones.
+            for &i in &hidden {
+                self.image_scene_shapes.remove(i);
+            }
+            let removed = hidden.len() as u32;
+            total_removed = total_removed.saturating_add(removed);
+
+            // Rebuild the canvas so the evolution evaluates against the right
+            // context — without the holes the removed shapes used to fill.
+            self.gpu.clear_canvas();
+            for (_, p) in &self.image_scene_shapes {
+                self.gpu.composite_shape(p);
+            }
+
+            // Evolve a replacement per freed slot. Each winner is composited
+            // and appended immediately so the next replacement targets the
+            // next-worst remaining gap.
+            for _ in 0..removed {
+                if !self.gpu.control.checkpoint() {
+                    return total_removed;
+                }
+                self.generator
+                    .limit_dyed(self.image_scene_shapes.iter().map(|(_, p)| p));
+                let Some((candidate, _score)) = evolve_best_candidate(
+                    &self.gpu,
+                    &mut self.generator,
+                    &self.settings,
+                    &mut rng,
+                ) else {
+                    break;
+                };
+                self.gpu.composite_shape(&candidate);
+                // Pruning leaves gaps, so the count may be an id still in use.
+                let id = self.image_scene_shapes.iter().map(|(id, _)| id + 1).max().unwrap_or(0);
+                self.image_scene_shapes.push((id, candidate));
+                self.gpu.control.placed.store(
+                    self.image_scene_shapes.len() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+        total_removed
     }
 
     fn scene_failure(&mut self, error: AppError) {
@@ -1118,6 +1402,32 @@ impl GenerationContext {
 
     /// Handle video frame completion: save current frame, advance to next.
     fn handle_video_frame_complete(&mut self, window: &Window) {
+        // After the keyframe has been laid down but before anything about this
+        // frame reaches disk, strip shapes that are fully hidden behind later
+        // ones and evolve replacements. Hidden mobs in a Minecraft scene are
+        // the clearest win: they consume the per-frame playback budget while
+        // contributing nothing to the picture. New replacements inherit the
+        // just-born fade-in, so they slide into the next interpolation window
+        // cleanly instead of popping.
+        if self.settings.efficient_figure_usage {
+            if let Some(pipeline) = self.video_pipeline.as_mut() {
+                let removed = pipeline.prune_hidden_and_regrow(
+                    &self.gpu,
+                    &mut self.generator,
+                    &self.settings,
+                    &self.shape_masks,
+                    3,
+                );
+                if removed > 0 {
+                    log::info!(
+                        "efficient_figure_usage: pruned {} hidden shape(s) on frame {}",
+                        removed,
+                        self.overlay.frame_number
+                    );
+                }
+            }
+        }
+
         // Render interpolated frames between the previous and current keyframe.
         let interp = self.settings.interpolation_steps;
         if interp > 0 && self.overlay.frame_number > 0 {
@@ -1193,6 +1503,11 @@ impl GenerationContext {
                 return;
             }
         }
+        if let Some(pipeline) = &self.video_pipeline {
+            let shapes: Vec<_> = pipeline.shapes.iter().map(|s| s.params).collect();
+            self.brush_tally.add_frame(self.gpu.canvas_size, &self.shape_masks, &shapes);
+            self.overlay.brushes = self.brush_tally.rows();
+        }
 
         if let Some(ref mut decoder) = self.video_decoder {
             if let Some(frame_data) = decoder.next_frame() {
@@ -1221,6 +1536,10 @@ impl GenerationContext {
                     frame_data,
                     self.gpu.canvas_size,
                 );
+                self.generator.set_variants(self.variants.clone());
+                self.generator.set_color_prior(self.color_prior.clone());
+                self.generator.set_similar(self.similar.clone());
+                apply_importance(&mut self.importance, &self.gpu, &mut self.generator);
 
                 if let Some(ref mut pipeline) = self.video_pipeline {
                     if !(pipeline.shapes.is_empty() && self.generator.empty_canvas_is_solution()) {
@@ -1229,6 +1548,7 @@ impl GenerationContext {
                             &self.gpu,
                             &mut self.generator,
                             &self.settings,
+                            &self.shape_masks,
                         );
                         // After adapting/replacing existing shapes, grow the
                         // population toward max_shapes so new content appearing in
@@ -1287,9 +1607,154 @@ impl GenerationContext {
         }
     }
 
+    /// Make an MP4 from whatever video frames have been committed so far
+    /// (triggered by Pause). If a Minecraft scene export is in progress, also
+    /// drop a timestamped `scene_snapshot_*.json` next to the live `scene.json`
+    /// so the mod can play back what's generated without waiting for the whole
+    /// run to finish. Idempotent: a repeated pause while already paused is a
+    /// no-op in the UI handler, but is safe here either way.
+    fn save_partial_video_and_scene_snapshot(&mut self, window: &Window) {
+        if self.output_frame_index == 0 {
+            self.overlay.add_notification(
+                "No completed video frames yet / Пока нет готовых кадров".into(),
+                6.0,
+                true,
+            );
+            // Still fulfil the pause request — the user asked for a pause and
+            // got one, we just had nothing to encode.
+            self.gpu
+                .control
+                .paused
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            window.set_title("TeekasFigure - Paused");
+            return;
+        }
+
+        let committed = self.output_frame_index;
+        log::info!("Encoding partial video from {committed} committed frames");
+        window.set_title("TeekasFigure - Creating partial video…");
+
+        let stem = self
+            .source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video");
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let output_mp4 = self
+            .output_folder
+            .join(format!("{stem}_partial_{stamp}.mp4"));
+        let args = self.ffmpeg_assembly_args(&output_mp4, committed);
+        let encode_result =
+            crate::io::video::encode_cancellable(&args, &self.gpu.control.cancelled);
+        if self
+            .gpu
+            .control
+            .cancelled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let encoded_ok = matches!(&encode_result, Ok(o) if o.status.success());
+        let file_ready = std::fs::metadata(&output_mp4)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if encoded_ok && file_ready {
+            self.overlay.add_notification(
+                format!(
+                    "Видео из готовых кадров сохранено / Partial video saved: {}",
+                    output_mp4.display()
+                ),
+                20.0,
+                false,
+            );
+        } else {
+            let detail = match &encode_result {
+                Ok(o) if !o.status.success() => {
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    format!("ffmpeg exited with {}: {}", o.status, stderr.trim())
+                }
+                Ok(_) => "ffmpeg succeeded but output file is missing or empty".into(),
+                Err(e) => format!("failed to launch ffmpeg: {e}"),
+            };
+            self.overlay
+                .add_notification(format!("Partial video failed: {detail}"), 20.0, true);
+        }
+
+        if let Some(writer) = &mut self.scene_writer {
+            match writer.snapshot_scene_json() {
+                Ok(path) => self.overlay.add_notification(
+                    format!(
+                        "Minecraft-сцена сохранена / Scene saved: {}",
+                        path.display()
+                    ),
+                    20.0,
+                    false,
+                ),
+                Err(e) => self.overlay.add_notification(
+                    format!("Minecraft scene snapshot failed: {e}"),
+                    20.0,
+                    true,
+                ),
+            }
+        }
+
+        self.gpu
+            .control
+            .paused
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        window.set_title("TeekasFigure - Paused (partial video saved)");
+    }
+
+    /// FFmpeg argv for assembling `frame_%05d.png` into `output_mp4`, honoring
+    /// `preserve_audio` by muxing the source audio when available. Shared by
+    /// the final encode and the pause-time partial encode so the two paths
+    /// stay consistent — same codec, same even-dimension pad, same quality.
+    /// `frame_count` is informational (ffmpeg stops at the last available
+    /// numbered frame on its own); callers pass it just so the log line
+    /// matches the committed frame count.
+    fn ffmpeg_assembly_args(&self, output_mp4: &std::path::Path, _frame_count: u64) -> Vec<String> {
+        let fps = self.video_decoder.as_ref().map(|d| d.fps).unwrap_or(30.0);
+        let output_fps = fps * (self.settings.interpolation_steps as f64 + 1.0);
+        let frames_pattern = self.output_folder.join("frame_%05d.png");
+        let framerate = format!("{output_fps}");
+        let frames_pattern_str = frames_pattern.to_str().unwrap_or("").to_string();
+        let output_mp4_str = output_mp4.to_str().unwrap_or("").to_string();
+        let source_str = self.source_path.to_str().unwrap_or("").to_string();
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-framerate".into(),
+            framerate,
+            "-i".into(),
+            frames_pattern_str,
+        ];
+        let want_audio = self.settings.preserve_audio && !source_str.is_empty();
+        if want_audio {
+            args.push("-i".into());
+            args.push(source_str);
+            args.push("-map".into());
+            args.push("0:v:0".into());
+            args.push("-map".into());
+            args.push("1:a:0?".into());
+            args.push("-c:a".into());
+            args.push("aac".into());
+            args.push("-shortest".into());
+        }
+        args.push("-c:v".into());
+        args.push("libx264".into());
+        args.push("-vf".into());
+        args.push("pad=ceil(iw/2)*2:ceil(ih/2)*2".into());
+        args.push("-pix_fmt".into());
+        args.push("yuv420p".into());
+        args.push("-v".into());
+        args.push("quiet".into());
+        args.push(output_mp4_str);
+        args
+    }
+
     /// Encode the saved frames into the final MP4.
     fn finalize_video(&mut self, window: &Window) {
         self.finish_scene();
+        self.save_brush_report();
         self.auto_saved = true;
         self.climber.state = GenerationState::Completed;
         window.set_title("TeekasFigure - Video Complete");
@@ -1304,49 +1769,7 @@ impl GenerationContext {
             .unwrap_or("video");
         let output_mp4 = self.output_folder.join(format!("{}_result.mp4", stem));
 
-        let fps = self.video_decoder.as_ref().map(|d| d.fps).unwrap_or(30.0);
-        let output_fps = fps * (self.settings.interpolation_steps as f64 + 1.0);
-
-        let frames_pattern = self.output_folder.join("frame_%05d.png");
-
-        // Build the FFmpeg args. When audio preservation is on, add the source
-        // video as a second input and map its audio stream (optional via "?"),
-        // so a source without audio still encodes fine.
-        let framerate = format!("{}", output_fps);
-        let frames_pattern_str = frames_pattern.to_str().unwrap_or("").to_string();
-        let output_mp4_str = output_mp4.to_str().unwrap_or("").to_string();
-        let source_str = self.source_path.to_str().unwrap_or("").to_string();
-
-        let mut args: Vec<String> = vec![
-            "-y".into(),
-            "-framerate".into(),
-            framerate,
-            "-i".into(),
-            frames_pattern_str,
-        ];
-
-        let want_audio = self.settings.preserve_audio && !source_str.is_empty();
-        if want_audio {
-            args.push("-i".into());
-            args.push(source_str);
-            args.push("-map".into());
-            args.push("0:v:0".into());
-            args.push("-map".into());
-            args.push("1:a:0?".into()); // optional: skip if source has no audio
-            args.push("-c:a".into());
-            args.push("aac".into());
-            args.push("-shortest".into());
-        }
-
-        args.push("-c:v".into());
-        args.push("libx264".into());
-        args.push("-vf".into());
-        args.push("pad=ceil(iw/2)*2:ceil(ih/2)*2".into());
-        args.push("-pix_fmt".into());
-        args.push("yuv420p".into());
-        args.push("-v".into());
-        args.push("quiet".into());
-        args.push(output_mp4_str);
+        let args = self.ffmpeg_assembly_args(&output_mp4, self.output_frame_index);
 
         let encode_result =
             crate::io::video::encode_cancellable(&args, &self.gpu.control.cancelled);
@@ -1464,7 +1887,16 @@ impl ApplicationHandler for AppHandler {
                 Key::Named(NamedKey::Space) => {
                     if let Screen::Generation(g) = &app.screen {
                         let control = &g.gpu.control;
-                        control.paused.fetch_xor(true, Ordering::Relaxed);
+                        let paused = control.paused.load(Ordering::Relaxed);
+                        if paused {
+                            control.paused.store(false, Ordering::Relaxed);
+                        } else if g.overlay.is_video {
+                            control
+                                .partial_video_requested
+                                .store(true, Ordering::Relaxed);
+                        } else {
+                            control.paused.store(true, Ordering::Relaxed);
+                        }
                     }
                 }
                 Key::Character(ref c) if c.eq_ignore_ascii_case("s") => {
@@ -1562,6 +1994,29 @@ impl ApplicationHandler for AppHandler {
     }
 }
 
+/// Weights the error of the generator's target by its importance map. A model
+/// that fails is dropped and every pixel counts alike again.
+fn apply_importance(
+    model: &mut Option<crate::algorithm::importance::ImportanceModel>,
+    gpu: &GpuContext,
+    generator: &mut CandidateGenerator,
+) {
+    let Some(importance) = model else {
+        return;
+    };
+    match importance.weights(generator.target_pixels(), gpu.canvas_size) {
+        Ok(weights) => {
+            gpu.upload_importance(&weights);
+            generator.set_importance(Some(Arc::new(weights)));
+        }
+        Err(error) => {
+            log::warn!("Importance map failed: {error}");
+            *model = None;
+            gpu.upload_importance(&vec![1.0; (gpu.canvas_size.0 * gpu.canvas_size.1) as usize]);
+        }
+    }
+}
+
 fn generation_refresh_interval(panel_visible: bool, paused: bool, finished: bool) -> Duration {
     if paused || finished {
         Duration::from_millis(250)
@@ -1583,6 +2038,73 @@ fn dialog_owner(window: &winit::window::Window) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One generation exactly as the Start button runs it, with the window
+    /// hidden. BENCH_BASE = app folder (settings.toml, input_media, output),
+    /// BENCH_MEDIA = file name inside input_media.
+    #[test]
+    #[ignore = "full generation run; needs BENCH_BASE and BENCH_MEDIA"]
+    fn run_generation_headless() {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        let _ = env_logger::builder()
+            .filter_level(log::LevelFilter::Info)
+            .try_init();
+        let base_dir = PathBuf::from(std::env::var("BENCH_BASE").unwrap());
+        let media = base_dir
+            .join("input_media")
+            .join(std::env::var("BENCH_MEDIA").unwrap());
+        let settings = Settings::load_or_create(&base_dir.join("settings.toml")).unwrap();
+        let language = crate::ui::i18n::load_language(&base_dir);
+
+        let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
+        #[allow(deprecated)]
+        let window = Arc::new(
+            event_loop
+                .create_window(Window::default_attributes().with_visible(false))
+                .unwrap(),
+        );
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let surface = instance.create_surface(window.clone()).unwrap();
+        let (device, queue, surface_format, active_gpu, available_gpus) = pollster::block_on(
+            GpuContext::init_device_with_surface(&instance, &surface, settings.gpu_adapter.as_deref()),
+        )
+        .unwrap();
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui_ctx.viewport_id(),
+            &window,
+            None,
+            None,
+            None,
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(&device, surface_format, None, 1, false);
+        let mut app = App::new(
+            Arc::new(device),
+            Arc::new(queue),
+            surface,
+            surface_format,
+            window.clone(),
+            egui_state,
+            egui_renderer,
+            egui_ctx,
+            base_dir,
+            settings.clone(),
+            language,
+            active_gpu,
+            available_gpus,
+        );
+
+        let started = Instant::now();
+        let mut generation = app.begin_generation(media, settings, language).unwrap();
+        while generation.gpu.control.checkpoint() {
+            generation.run_generation_step(&window);
+            if generation.climber.state == GenerationState::Completed {
+                break;
+            }
+        }
+        log::info!("Generation finished in {:.0} s", started.elapsed().as_secs_f64());
+    }
 
     #[test]
     #[ignore = "requires a real GPU; renders the generation screen and verifies visible shapes"]
@@ -1652,7 +2174,8 @@ mod tests {
             hue_shift: 0.0,
             saturation_scale: 1.0,
             brightness_scale: 1.0,
-            _padding: [0.0; 2],
+            cover_layer: 0.0,
+            pattern_color: 0,
         });
         gpu.control.placed.store(1, Ordering::Relaxed);
         gpu.control.begin_search(10);
@@ -1671,6 +2194,54 @@ mod tests {
             panel_visible: true,
         };
         let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 780.0))),
+            ..Default::default()
+        };
+        // Where each text of the panel is drawn, on a context of its own so the
+        // renderer below still gets the font texture from the first frame.
+        let probe = egui::Context::default();
+        let layout = |view: &mut GenerationView, metrics: crate::monitor::Sample| {
+            let mut texts = std::collections::BTreeMap::new();
+            // The first pass lets egui settle sizes it remembers between frames.
+            for _ in 0..2 {
+                texts.clear();
+                let output = probe.run(input.clone(), |ctx| view.render_controls(ctx, "NVIDIA GeForce RTX 3050 Ti Laptop GPU · Vulkan", metrics.clone()));
+                for clipped in output.shapes {
+                    if let egui::Shape::Text(text) = clipped.shape {
+                        texts.insert(text.galley.text().to_string(), text.pos);
+                    }
+                }
+            }
+            texts
+        };
+        view.overlay.brush_kinds = 8;
+        gpu.control.begin_search(10);
+        let empty = layout(&mut view, crate::monitor::Sample::default());
+        gpu.control.searched(-123.456);
+        gpu.control.paused.store(true, Ordering::Relaxed);
+        view.rate = 1234567.0;
+        view.overlay.brushes = (0..8)
+            .map(|i| io::brush_report::BrushRow { name: format!("brush{i}"), shapes: 1234.0, share: 0.123 })
+            .collect();
+        let full = layout(
+            &mut view,
+            crate::monitor::Sample {
+                cpu_percent: Some(100.0),
+                ram_bytes: Some(123456 << 20),
+                gpu_percent: Some(100.0),
+                gpu_engine: "3D".into(),
+                gpu_memory_bytes: Some(123456 << 20),
+            },
+        );
+        gpu.control.paused.store(false, Ordering::Relaxed);
+        for text in ["Вычислено поколений (всего)", "Кисти: фигур · видимая доля", "Остальные", "Снимок", "Остановить / Настройки"] {
+            assert_eq!(empty.get(text), full.get(text), "{text} moved");
+            assert!(empty.contains_key(text), "{text} is missing");
+        }
+        assert!(full.contains_key("brush5") && !full.contains_key("brush6"));
+        gpu.control.searched(-2.0);
+        view.overlay.brushes.truncate(3);
         let mut renderer =
             egui_wgpu::Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, None, 1, false);
         for iteration in 0..6 {

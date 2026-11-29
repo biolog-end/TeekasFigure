@@ -32,6 +32,10 @@ pub struct OverlayState {
     pub is_video: bool,
     /// UI language for overlay labels.
     pub language: Language,
+    /// Brushes the result is made of, the largest visible share first.
+    pub brushes: Vec<crate::io::brush_report::BrushRow>,
+    /// Distinct brushes loaded; the panel keeps that many report rows.
+    pub brush_kinds: usize,
 }
 
 impl OverlayState {
@@ -45,6 +49,8 @@ impl OverlayState {
             notifications: Vec::new(),
             is_video,
             language: Language::English,
+            brushes: Vec::new(),
+            brush_kinds: 0,
         }
     }
 

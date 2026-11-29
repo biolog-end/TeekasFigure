@@ -45,6 +45,9 @@ pub struct FrameShape {
     pub hue_turns: f32,
     pub saturation: f32,
     pub brightness: f32,
+    /// Two-tone brushes: Minecraft `DyeColor` ids of the body and pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dyes: Option<[u8; 2]>,
 }
 
 impl FrameShape {
@@ -61,6 +64,7 @@ impl FrameShape {
             hue_turns: p.hue_shift,
             saturation: p.saturation_scale,
             brightness: p.brightness_scale,
+            dyes: crate::algorithm::brush_variants::dye_ids(&p),
         }
     }
 
@@ -101,6 +105,64 @@ fn failure(error: impl std::fmt::Display) -> AppError {
     }
 }
 
+/// Keep only characters that are safe in a filename on Windows and Linux.
+/// Everything else (spaces, Cyrillic, punctuation) is collapsed to '_' so the
+/// folder name stays searchable and copy-pasteable from a terminal.
+fn sanitize_stem(stem: &str) -> String {
+    let mut out = String::with_capacity(stem.len());
+    let mut prev_underscore = false;
+    for c in stem.chars() {
+        let keep = c.is_ascii_alphanumeric() || c == '-' || c == '.';
+        if keep {
+            out.push(c);
+            prev_underscore = false;
+        } else if !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    // Trim leading/trailing junk and cap to a readable 40 chars.
+    let trimmed: String = out.trim_matches(['_', '.', '-']).chars().take(40).collect();
+    if trimmed.is_empty() {
+        "source".into()
+    } else {
+        trimmed
+    }
+}
+
+/// Short alphanumeric tag so parallel runs on the same source don't collide.
+/// Uses the system time's low bits — reseeding `thread_rng` here would add
+/// a dependency the module otherwise doesn't need.
+fn short_random_suffix() -> String {
+    const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 ^ d.as_secs())
+        .unwrap_or(0);
+    // Fold the pointer address of a stack var in to decorrelate rapid calls.
+    let mix = &n as *const u64 as usize as u64;
+    n ^= mix.rotate_left(13);
+    let mut out = String::with_capacity(6);
+    for _ in 0..6 {
+        out.push(ALPHABET[(n % ALPHABET.len() as u64) as usize] as char);
+        n /= ALPHABET.len() as u64;
+        if n == 0 {
+            n = mix.rotate_left(29);
+        }
+    }
+    out
+}
+
+fn scene_folder_prefix(source: &Path, is_video: bool, max_shapes: u32) -> String {
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("source");
+    let safe = sanitize_stem(stem);
+    let kind = if is_video { "video" } else { "image" };
+    format!("{safe}_{kind}_{max_shapes}mobs")
+}
+
 impl SceneWriter {
     pub fn new(
         output: &Path,
@@ -120,16 +182,25 @@ impl SceneWriter {
             output,
             layers.iter().map(|l| l.pixels.len() as u64).sum(),
         )?;
-        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
-        let mut suffix = 0u64;
-        let folder = loop {
-            let path = output.join(format!("scene_{stamp}_{suffix}"));
-            match fs::create_dir(&path) {
-                Ok(()) => break path,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => suffix += 1,
+        // A readable folder name: `<source>_video_<N>mobs_<rand>` or
+        // `<source>_image_<N>mobs_<rand>`. For video we don't yet know how
+        // many frames it will end up with, so the frame count is added later
+        // in `finish()`. Random suffix stays short — 6 chars is enough to
+        // separate concurrent runs on the same source.
+        let base_name = scene_folder_prefix(source, is_video, settings.max_shapes);
+        let mut folder = output.join(format!("{base_name}_{}", short_random_suffix()));
+        for _ in 0..256 {
+            match fs::create_dir(&folder) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    folder = output.join(format!("{base_name}_{}", short_random_suffix()));
+                }
                 Err(e) => return Err(failure(e)),
             }
-        };
+        }
+        if !folder.is_dir() {
+            return Err(failure("could not reserve a unique scene folder"));
+        }
         // Create the incomplete manifest first: a failed asset write must never
         // leave a scene which advertises itself as a finished export.
         let manifest = Manifest {
@@ -242,8 +313,71 @@ impl SceneWriter {
             self.manifest.complete = false;
             return Err(e);
         }
+        // Fold the final frame count into a video folder's name so a casual
+        // directory listing already tells you how long the scene is. Image
+        // scenes always have one frame, so renaming would add noise there.
+        // Must close the frames handle first — Windows refuses to rename a
+        // directory that still has an open file inside. If the rename fails
+        // the manifest is still complete where it is; log and move on.
+        if self.manifest.is_video {
+            let _ = self.frames.take();
+            if let Ok(new_folder) = self.rename_with_frame_count() {
+                self.folder = new_folder;
+            }
+        }
         Ok(self.folder.clone())
     }
+
+    /// Rename the folder from `<base>_<rand>` to `<base>_<N>frames_<rand>`
+    /// where N is the committed frame count. Reversible-ish: the new name
+    /// still contains the original random suffix, so follow-up tools (the mod)
+    /// can find the scene regardless of which name they recorded.
+    fn rename_with_frame_count(&self) -> Result<PathBuf, AppError> {
+        let parent = self.folder.parent().ok_or_else(|| failure("no parent"))?;
+        let old_name = self
+            .folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| failure("non-utf-8 folder"))?;
+        let Some(sep) = old_name.rfind('_') else {
+            return Err(failure("unexpected folder layout"));
+        };
+        let base = &old_name[..sep];
+        let rand = &old_name[sep + 1..];
+        let new_name = format!("{base}_{}frames_{rand}", self.manifest.frame_count);
+        let new_folder = parent.join(new_name);
+        fs::rename(&self.folder, &new_folder).map_err(failure)?;
+        Ok(new_folder)
+    }
+
+    /// Write a *completed* copy of the current manifest alongside `scene.json`.
+    /// Minecraft can load this snapshot while the generator keeps running —
+    /// the frames file is append-only, so a reader that stops at `frame_count`
+    /// never sees a partial append. The live `scene.json` stays incomplete so
+    /// a cancellation after the snapshot still produces an accurate record of
+    /// everything that eventually finished.
+    pub fn snapshot_scene_json(&mut self) -> Result<PathBuf, AppError> {
+        let frames = self.frames.as_mut().unwrap();
+        frames.flush().map_err(failure)?;
+        frames.get_ref().sync_all().map_err(failure)?;
+
+        // Serialise with `complete = true` into a sidecar; the main manifest
+        // keeps its real (in-progress) state so Drop can finish correctly.
+        let was_complete = self.manifest.complete;
+        self.manifest.complete = true;
+        let data = serde_json::to_vec_pretty(&self.manifest).map_err(failure)?;
+        self.manifest.complete = was_complete;
+
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let out = self
+            .folder
+            .join(format!("scene_snapshot_{stamp}.json"));
+        let pending = out.with_extension("json.pending");
+        fs::write(&pending, data).map_err(failure)?;
+        fs::rename(pending, &out).map_err(failure)?;
+        Ok(out)
+    }
+
 
     fn save_manifest(&mut self) -> Result<(), AppError> {
         let data = serde_json::to_vec_pretty(&self.manifest).map_err(failure)?;
@@ -289,7 +423,8 @@ mod tests {
             hue_shift: 0.0,
             saturation_scale: 1.0,
             brightness_scale: 1.0,
-            _padding: [0.0; 2],
+            cover_layer: 0.0,
+            pattern_color: 0,
         }
     }
 
@@ -343,6 +478,7 @@ mod tests {
         assert_eq!(frames[0].shapes[0].size_px, [32.0, 32.0]);
         assert_eq!(frames[0].shapes[0].rotation_radians, 0.75);
         assert_eq!(frames[1].time_seconds, 1.0 / 24.0);
+        assert_eq!(frames[0].shapes[0].dyes, None);
         assert_eq!(
             image::open(folder.join("brushes/0000.png"))
                 .unwrap()
@@ -356,6 +492,26 @@ mod tests {
         let other = self::writer(tmp.path());
         assert_ne!(other.folder, folder);
         assert!(folder.join("scene.json").is_file());
+    }
+
+    #[test]
+    fn two_tone_shapes_carry_their_dye_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer = writer(tmp.path());
+        let fish = CandidateParams {
+            use_original_color: 2.0,
+            r: 249.0 / 255.0,
+            g: 128.0 / 255.0,
+            b: 29.0 / 255.0,
+            pattern_color: 0x1D1D21,
+            ..candidate()
+        };
+        writer.write_frame([(1, fish)]).unwrap();
+        let folder = writer.finish().unwrap();
+        let line = fs::read_to_string(folder.join("frames.jsonl")).unwrap();
+        let frame: Frame = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        assert_eq!(frame.shapes[0].dyes, Some([1, 15]));
+        assert!(line.contains("\"dyes\":[1,15]"));
     }
 
     #[test]
@@ -416,5 +572,60 @@ mod tests {
             serde_json::from_slice(&fs::read(folder.join("scene.json")).unwrap()).unwrap();
         assert_eq!(manifest.frame_count, 1);
         assert!(!manifest.complete);
+    }
+
+    #[test]
+    fn folder_name_carries_source_type_and_mob_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            shape_resolution: 16,
+            export_scene: true,
+            max_shapes: 300,
+            ..Settings::default()
+        };
+        let layers = vec![ShapeLayer {
+            pixels: [37, 81, 129, 200].repeat(256),
+        }];
+        let sources = vec![PathBuf::from("creeper.png")];
+        // Video: three frames, 300-mob budget.
+        let mut w = SceneWriter::new(
+            tmp.path(),
+            Path::new("bad apple.mp4"),
+            (64, 48),
+            24.0,
+            true,
+            &settings,
+            &layers,
+            &sources,
+        )
+        .unwrap();
+        for i in 0..3 {
+            w.write_frame([(i, candidate())]).unwrap();
+        }
+        let folder = w.finish().unwrap();
+        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("bad_apple_video_300mobs_3frames_"), "{name}");
+        // Suffix is 6 base36 characters.
+        let suffix = name.rsplit('_').next().unwrap();
+        assert_eq!(suffix.len(), 6);
+        assert!(suffix.chars().all(|c| c.is_ascii_alphanumeric()));
+
+        // Image: no frame count in the folder name.
+        let mut w = SceneWriter::new(
+            tmp.path(),
+            Path::new("cat.png"),
+            (64, 48),
+            1.0,
+            false,
+            &settings,
+            &layers,
+            &sources,
+        )
+        .unwrap();
+        w.write_frame([(0, candidate())]).unwrap();
+        let folder = w.finish().unwrap();
+        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("cat_image_300mobs_"), "{name}");
+        assert!(!name.contains("frames"), "{name}");
     }
 }

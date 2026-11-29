@@ -1,210 +1,584 @@
 package dev.teekasfigure.exporter;
 
-import com.google.gson.*;
-import java.io.*;
-import java.nio.file.*;
-import java.util.*;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** Validate/pack once, then seek a compact temporary timeline during playback. */
 public final class SceneTimeline implements AutoCloseable {
-    public enum View { TOP, FRONT }
-    public record Brush(String type,double span,double yaw,double depth,double minDepth,double pivotX,double pivotY,double pivotZ,String pose) {}
-    public record Shape(long id,int brush,double x,double y,double size,double rotation) {}
-    public record Frame(long index,List<Shape> shapes,double[] bottoms,double height) {}
     public final Path folder;
-    public final double fps,width,height;
+    public final String sourceName;
+    public final double fps;
+    public final double width;
+    public final double height;
     public final long count;
-    public final Brush[] brushes;
-    public final View view;
+    public final SceneTimeline.Brush[] brushes;
     public final int peakMobs;
-    public final double pixelsPerBlock,maxStackHeight;
+    public final double pixelsPerBlock;
+    public final double maxStackHeight;
+    public final boolean perspectiveCompensated;
+    public final boolean frontView;
+    public final double perspectiveDistance;
+    public final double perspectiveBaseFactor;
+    public final double physicalWidth;
+    public final double physicalHeight;
+    public final int interpolationStride;
+    private final double sourceFps;
+    private final long sourceCount;
     private final AtomicBoolean cancelled;
     private BufferedReader reader;
     private long nextIndex;
-    private Frame current;
+    private SceneTimeline.Frame current;
     private Path playbackCache;
     private RandomAccessFile playbackReader;
     private long[] offsets;
-    private final char[] textBuffer=new char[8192];
-    private int textCursor,textLength;
+    private final char[] textBuffer = new char[8192];
+    private int textCursor;
+    private int textLength;
     private final LayerPacker.Footprint[] footprints;
 
-    public SceneTimeline(Path manifestPath,long budget,AtomicBoolean cancelled,AtomicInteger progress) throws IOException {
-        this.cancelled=cancelled;
-        folder=manifestPath.toAbsolutePath().getParent();
-        JsonObject root=readObject(manifestPath,4*1024*1024);
-        if (root.get("schema_version").getAsInt()!=1 || !root.get("complete").getAsBoolean()) throw new IOException("Scene must be complete, schema version 1");
-        JsonArray dimensions=root.getAsJsonArray("canvas_px");
-        width=positive(dimensions.get(0)); height=positive(dimensions.get(1)); fps=positive(root.get("fps"));
-        count=root.get("frame_count").getAsLong(); if(count<=0) throw new IOException("Scene has no frames");
-        var runtime=Runtime.getRuntime();
-        long availableHeap=runtime.maxMemory()-runtime.totalMemory()+runtime.freeMemory();
-        if(count>=Integer.MAX_VALUE || count>availableHeap/64)throw new IOException("Timeline index exceeds safe Java memory budget");
-        brushes=new Brush[root.getAsJsonArray("brushes").size()];
-        footprints=new LayerPacker.Footprint[brushes.length];
-        Arrays.fill(footprints,LayerPacker.Footprint.solid());
-        for(JsonElement element:root.getAsJsonArray("brushes")) {
-            JsonObject row=element.getAsJsonObject();
-            if(!row.has("texture"))continue;
-            int index=row.get("index").getAsInt();if(index<0 || index>=brushes.length)throw new IOException("Invalid texture index");
-            Path texture=folder.resolve(row.get("texture").getAsString()).normalize();
-            if(!texture.startsWith(folder))throw new IOException("Brush texture is outside the scene folder");
-            if(cancelled.get())throw new IOException("Cancelled");
-            footprints[index]=LayerPacker.Footprint.read(texture);
-        }
-        JsonArray mappings=JsonParser.parseString(readText(folder.resolve("minecraft_mapping.json"),4*1024*1024)).getAsJsonArray();
-        View mappedView=null;
-        for(JsonElement element:mappings) {
-            JsonObject row=element.getAsJsonObject(); int index=row.get("brush_index").getAsInt();
-            if(index<0 || index>=brushes.length || brushes[index]!=null) throw new IOException("Invalid brush index");
-            if(row.get("entity_type")==null || row.get("entity_type").isJsonNull()) continue;
-            String viewName=row.has("view") && !row.get("view").isJsonNull()?row.get("view").getAsString():"top";
-            View rowView=switch(viewName){case "top" -> View.TOP;case "front" -> View.FRONT;default -> throw new IOException("Unsupported mob capture view: "+viewName);};
-            if(mappedView!=null && mappedView!=rowView)throw new IOException("A scene cannot mix top-view and front-view mob captures");
-            mappedView=rowView;
-            String type=row.get("entity_type").getAsString();
-            if(!type.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")) throw new IOException("Invalid entity type");
-            JsonArray size=row.getAsJsonArray("reference_size_blocks"); double span=positive(size.get(0));
-            if(Math.abs(positive(size.get(1))-span)>span*0.001) throw new IOException("Mob captures must be square");
-            JsonArray pivot=row.getAsJsonArray("pivot_blocks");
-            brushes[index]=new Brush(type,span,value(row.get("yaw_offset_degrees")),positive(row.get("depth_blocks")),
-                row.has("min_depth_blocks")?value(row.get("min_depth_blocks")):0,
-                value(pivot.get(0)),value(pivot.get(1)),value(pivot.get(2)),row.has("pose")?row.get("pose").getAsString():"");
-        }
-        view=mappedView==null?View.TOP:mappedView;
-        int peak=0; double peakDepthPixels=0,maxScaleNumerator=0;
-        offsets=new long[(int)count+1];
-        playbackCache=Files.createTempFile("teekasfigure-playback-",".bin");
-        try {
-          open();
-          try(var cache=new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(playbackCache)))) {
-            for(long i=0;i<count;i++) {
-                Frame frame=readFrame(); if(frame==null) throw new IOException("Truncated timeline");
-                peak=Math.max(peak,frame.shapes.size());
-                if(peak>budget) throw new IOException("Mobs: "+peak+"; replay budget: "+budget+". Increase the budget to try this scene.");
-                for(Shape shape:frame.shapes) {
-                    Brush brush=brushes[shape.brush];
-                    double numerator=shape.size/brush.span;
-                    maxScaleNumerator=Math.max(maxScaleNumerator,numerator);
+    public SceneTimeline(Path manifestPath, long budget, AtomicBoolean cancelled, AtomicInteger progress) throws IOException {
+        this(manifestPath, budget, cancelled, progress, 1.0, false, 70.0, 1.7777777777777777);
+    }
+
+    public SceneTimeline(Path manifestPath, long budget, AtomicBoolean cancelled, AtomicInteger progress, double requestedWorldScale) throws IOException {
+        this(manifestPath, budget, cancelled, progress, requestedWorldScale, false, 70.0, 1.7777777777777777);
+    }
+
+    public SceneTimeline(
+        Path manifestPath,
+        long budget,
+        AtomicBoolean cancelled,
+        AtomicInteger progress,
+        double requestedWorldScale,
+        boolean perspectiveCompensated,
+        double cameraFov,
+        double cameraAspect
+    ) throws IOException {
+        this.cancelled = cancelled;
+        this.perspectiveCompensated = perspectiveCompensated;
+        if (!Double.isFinite(requestedWorldScale) || requestedWorldScale < 0.25 || requestedWorldScale > 8.0) {
+            throw new IOException("Scene scale must be between 0.25x and 8x");
+        } else if (Double.isFinite(cameraFov)
+            && !(cameraFov < 20.0)
+            && !(cameraFov > 150.0)
+            && Double.isFinite(cameraAspect)
+            && !(cameraAspect < 0.25)
+            && !(cameraAspect > 4.0)) {
+            this.folder = manifestPath.toAbsolutePath().getParent();
+            JsonObject root = readObject(manifestPath, 4194304);
+            if (root.get("schema_version").getAsInt() == 1 && root.get("complete").getAsBoolean()) {
+                this.sourceName = root.has("source_name") && root.get("source_name").isJsonPrimitive() ? root.get("source_name").getAsString() : "";
+                JsonArray dimensions = root.getAsJsonArray("canvas_px");
+                this.width = positive(dimensions.get(0));
+                this.height = positive(dimensions.get(1));
+                this.sourceFps = positive(root.get("fps"));
+                this.sourceCount = root.get("frame_count").getAsLong();
+                if (this.sourceCount <= 0L) {
+                    throw new IOException("Scene has no frames");
+                } else {
+                    int interpolationSteps = 0;
+                    boolean video = root.has("is_video") && root.get("is_video").getAsBoolean();
+                    if (video && root.has("settings") && root.get("settings").isJsonObject()) {
+                        JsonElement configured = root.getAsJsonObject("settings").get("interpolation_steps");
+                        if (configured != null && configured.isJsonPrimitive() && configured.getAsJsonPrimitive().isNumber()) {
+                            long value = configured.getAsLong();
+                            if (value < 0L || value > 1000L) {
+                                throw new IOException("Interpolation step count exceeds playback safety limit");
+                            }
+
+                            interpolationSteps = (int)value;
+                        }
+                    }
+
+                    this.interpolationStride = interpolationSteps + 1;
+                    this.fps = this.sourceFps / (double)this.interpolationStride;
+                    this.count = (this.sourceCount - 1L) / (long)this.interpolationStride + 1L;
+                    Runtime runtime = Runtime.getRuntime();
+                    long availableHeap = runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory();
+                    if (this.count < 2147483647L && this.count <= availableHeap / 64L) {
+                        this.brushes = new SceneTimeline.Brush[root.getAsJsonArray("brushes").size()];
+                        this.footprints = new LayerPacker.Footprint[this.brushes.length];
+                        Arrays.fill(this.footprints, LayerPacker.Footprint.solid());
+
+                        for (JsonElement element : root.getAsJsonArray("brushes")) {
+                            JsonObject row = element.getAsJsonObject();
+                            if (row.has("texture")) {
+                                int index = row.get("index").getAsInt();
+                                if (index < 0 || index >= this.brushes.length) {
+                                    throw new IOException("Invalid texture index");
+                                }
+
+                                Path texture = this.folder.resolve(row.get("texture").getAsString()).normalize();
+                                if (!texture.startsWith(this.folder)) {
+                                    throw new IOException("Brush texture is outside the scene folder");
+                                }
+
+                                if (cancelled.get()) {
+                                    throw new IOException("Cancelled");
+                                }
+
+                                this.footprints[index] = LayerPacker.Footprint.read(texture);
+                            }
+                        }
+
+                        JsonArray mappings = JsonParser.parseString(readText(this.folder.resolve("minecraft_mapping.json"), 4194304)).getAsJsonArray();
+                        Boolean detectedFront = null;
+
+                        for (JsonElement elementx : mappings) {
+                            JsonObject row = elementx.getAsJsonObject();
+                            int indexx = row.get("brush_index").getAsInt();
+                            if (indexx < 0 || indexx >= this.brushes.length || this.brushes[indexx] != null) {
+                                throw new IOException("Invalid brush index");
+                            }
+
+                            if (row.get("entity_type") != null && !row.get("entity_type").isJsonNull()) {
+                                String type = row.get("entity_type").getAsString();
+                                if (!type.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")) {
+                                    throw new IOException("Invalid entity type");
+                                }
+
+                                String captureView = row.has("capture_view") ? row.get("capture_view").getAsString() : "top";
+                                if (!captureView.equals("top") && !captureView.equals("front")) {
+                                    throw new IOException("Unknown mob capture view: " + captureView);
+                                }
+
+                                boolean front = captureView.equals("front");
+                                if (detectedFront != null && detectedFront != front) {
+                                    throw new IOException("A scene cannot mix top-view and front-view mob brushes");
+                                }
+
+                                detectedFront = front;
+                                JsonArray size = row.getAsJsonArray("reference_size_blocks");
+                                double span = positive(size.get(0));
+                                if (Math.abs(positive(size.get(1)) - span) > span * 0.001) {
+                                    throw new IOException("Mob capture scale must be uniform");
+                                }
+
+                                JsonArray pivot = row.getAsJsonArray("pivot_blocks");
+                                JsonObject variant = row.has("variant") && row.get("variant").isJsonObject() ? row.getAsJsonObject("variant") : new JsonObject();
+                                this.brushes[indexx] = new SceneTimeline.Brush(
+                                    type,
+                                    span,
+                                    value(row.get("yaw_offset_degrees")),
+                                    positive(row.get("depth_blocks")),
+                                    row.has("min_depth_blocks") ? value(row.get("min_depth_blocks")) : 0.0,
+                                    value(pivot.get(0)),
+                                    value(pivot.get(1)),
+                                    value(pivot.get(2)),
+                                    row.has("pose") ? row.get("pose").getAsString() : "",
+                                    variant.has("color") ? variant.get("color").getAsString() : "",
+                                    variant.has("pattern") ? variant.get("pattern").getAsString() : "",
+                                    variant.has("variant") ? variant.get("variant").getAsString() : ""
+                                );
+                            }
+                        }
+
+                        this.frontView = Boolean.TRUE.equals(detectedFront);
+                        int peak = 0;
+                        double peakDepthPixels = 0.0;
+                        double maxScaleNumerator = 0.0;
+                        this.offsets = new long[(int)this.count + 1];
+                        this.playbackCache = Files.createTempFile("teekasfigure-playback-", ".bin");
+
+                        try {
+                            this.open();
+
+                            try (DataOutputStream cache = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(this.playbackCache)))) {
+                                long kept = 0L;
+
+                                for (long i = 0L; i < this.sourceCount; i++) {
+                                    boolean keyframe = i % (long)this.interpolationStride == 0L;
+                                    SceneTimeline.Frame frame = this.readFrame(keyframe, kept);
+                                    if (frame == null) {
+                                        throw new IOException("Truncated timeline");
+                                    }
+
+                                    progress.set((int)Math.min(2147483647L, i + 1L));
+                                    if (keyframe) {
+                                        peak = Math.max(peak, frame.shapes.size());
+                                        if ((long)peak > budget) {
+                                            throw new IOException("Mobs: " + peak + "; replay budget: " + budget + ". Increase the budget to try this scene.");
+                                        }
+
+                                        for (SceneTimeline.Shape shape : frame.shapes) {
+                                            SceneTimeline.Brush brush = this.brushes[shape.brush];
+                                            double numerator = shape.size / brush.span;
+                                            maxScaleNumerator = Math.max(maxScaleNumerator, numerator);
+                                        }
+
+                                        peakDepthPixels = Math.max(peakDepthPixels, frame.height());
+                                        long bytes = 20L + 56L * (long)frame.shapes().size();
+                                        if (Files.getFileStore(this.playbackCache).getUsableSpace() < bytes + 268435456L) {
+                                            throw new IOException("Not enough temporary disk space for playback cache");
+                                        }
+
+                                        this.offsets[(int)kept + 1] = Math.addExact(this.offsets[(int)kept], bytes);
+                                        cache.writeLong(frame.index());
+                                        cache.writeInt(frame.shapes().size());
+                                        cache.writeDouble(frame.height());
+
+                                        for (int j = 0; j < frame.shapes().size(); j++) {
+                                            SceneTimeline.Shape shape = frame.shapes().get(j);
+                                            cache.writeLong(shape.id());
+                                            cache.writeInt(shape.brush());
+                                            cache.writeDouble(shape.x());
+                                            cache.writeDouble(shape.y());
+                                            cache.writeDouble(shape.size());
+                                            cache.writeDouble(shape.rotation());
+                                            cache.writeDouble(frame.bottoms()[j]);
+                                            cache.writeInt(shape.dyes());
+                                        }
+
+                                        kept++;
+                                    }
+                                }
+
+                                if (kept != this.count) {
+                                    throw new IOException("Incorrect keyframe count");
+                                }
+
+                                if (this.readFrame(false, -1L) != null) {
+                                    throw new IOException("Extra frames beyond manifest count");
+                                }
+                            } finally {
+                                this.reader.close();
+                                this.reader = null;
+                            }
+
+                            this.peakMobs = peak;
+                            double var61 = Math.max(
+                                8.0, Math.max(Math.max(this.width, this.height) / 80.0, Math.max(maxScaleNumerator / 8.0, peakDepthPixels / 128.0))
+                            );
+                            double var63 = Math.max(this.width / (2.0 * cameraAspect), this.height / 2.0) / Math.tan(Math.toRadians(cameraFov) / 2.0) * 1.1;
+                            double farFactor = perspectiveCompensated ? 1.0 + peakDepthPixels / var63 : 1.0;
+                            if (Double.isFinite(farFactor) && !(farFactor > 1000000.0)) {
+                                this.pixelsPerBlock = Math.max(
+                                    var61 / requestedWorldScale,
+                                    Math.max(
+                                        this.frontView ? (var63 + peakDepthPixels) / 112.0 : 1.0,
+                                        Math.max(
+                                            Math.max(this.width, this.height) * farFactor / 192.0,
+                                            Math.max(maxScaleNumerator * farFactor / 64.0, peakDepthPixels / (double)(this.frontView ? 96 : 512))
+                                        )
+                                    )
+                                );
+                                this.maxStackHeight = peakDepthPixels / this.pixelsPerBlock;
+                                this.perspectiveDistance = perspectiveCompensated ? var63 / this.pixelsPerBlock : 0.0;
+                                this.perspectiveBaseFactor = farFactor;
+                                this.physicalWidth = this.width / this.pixelsPerBlock * farFactor;
+                                this.physicalHeight = this.height / this.pixelsPerBlock * farFactor;
+                                if (Double.isFinite(this.pixelsPerBlock)
+                                    && Double.isFinite(this.maxStackHeight)
+                                    && !(this.maxStackHeight > 512.0)
+                                    && Double.isFinite(this.physicalWidth)
+                                    && Double.isFinite(this.physicalHeight)
+                                    && !(this.physicalWidth > 192.001)
+                                    && !(this.physicalHeight > 192.001)
+                                    && (!perspectiveCompensated || !(this.perspectiveDistance < 0.25))) {
+                                    long estimatedBytes = (long)peak * 96L * 1024L + 67108864L;
+                                    if ((double)estimatedBytes > (double)(runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory()) * 0.65) {
+                                        throw new IOException(
+                                            "Not enough Java heap for " + peak + " world mobs. Reduce scene size or increase Minecraft memory."
+                                        );
+                                    } else {
+                                        this.playbackReader = new RandomAccessFile(this.playbackCache.toFile(), "r");
+                                        this.current = this.readCached(0L);
+                                    }
+                                } else {
+                                    throw new IOException("Scene is too deep for a safe perspective-compensated world stage");
+                                }
+                            } else {
+                                throw new IOException("Scene has too much layer depth for safe perspective compensation");
+                            }
+                        } catch (RuntimeException | Error | IOException var49) {
+                            if (this.playbackReader != null) {
+                                try {
+                                    this.playbackReader.close();
+                                } catch (IOException var45) {
+                                }
+                            }
+
+                            Files.deleteIfExists(this.playbackCache);
+                            throw var49;
+                        }
+                    } else {
+                        throw new IOException("Timeline index exceeds safe Java memory budget");
+                    }
                 }
-                peakDepthPixels=Math.max(peakDepthPixels,frame.height());
-                long bytes=20L+52L*frame.shapes().size();
-                if(Files.getFileStore(playbackCache).getUsableSpace()<bytes+256L*1024*1024)
-                    throw new IOException("Not enough temporary disk space for playback cache");
-                offsets[(int)i+1]=Math.addExact(offsets[(int)i],bytes);
-                cache.writeLong(frame.index());cache.writeInt(frame.shapes().size());cache.writeDouble(frame.height());
-                for(int j=0;j<frame.shapes().size();j++) {
-                    var shape=frame.shapes().get(j);
-                    cache.writeLong(shape.id());cache.writeInt(shape.brush());cache.writeDouble(shape.x());cache.writeDouble(shape.y());
-                    cache.writeDouble(shape.size());cache.writeDouble(shape.rotation());cache.writeDouble(frame.bottoms()[j]);
-                }
-                progress.set((int)Math.min(Integer.MAX_VALUE,i+1));
+            } else {
+                throw new IOException("Scene must be complete, schema version 1");
             }
-            if(readFrame()!=null) throw new IOException("Extra frames beyond manifest count");
-          } finally {reader.close();reader=null;}
-        peakMobs=peak;
-        // Keep a stage within a small group of chunks and avoid enormous models.
-        // Uniformly scale the whole stage: preserve the picture while keeping
-        // giant mob hitboxes/rendering and the camera height manageable.
-        pixelsPerBlock=Math.max(16,Math.max(Math.max(width,height)/80,Math.max(maxScaleNumerator/8,peakDepthPixels/128)));
-        maxStackHeight=peakDepthPixels/pixelsPerBlock;
-        if(!Double.isFinite(pixelsPerBlock) || !Double.isFinite(maxStackHeight) || maxStackHeight>1_000_000) throw new IOException("Scene is too deep for a safe world stage");
-        long estimatedBytes=(long)peak*96*1024+64L*1024*1024;
-        if(estimatedBytes>(runtime.maxMemory()-runtime.totalMemory()+runtime.freeMemory())*0.65) throw new IOException("Not enough Java heap for "+peak+" world mobs. Reduce scene size or increase Minecraft memory.");
-        playbackReader=new RandomAccessFile(playbackCache.toFile(),"r");
-        current=readCached(0);
-        } catch(IOException | RuntimeException | Error error) {
-            if(playbackReader!=null)try{playbackReader.close();}catch(IOException ignored){}
-            Files.deleteIfExists(playbackCache);
-            throw error;
+        } else {
+            throw new IOException("Invalid camera field of view or window aspect ratio");
         }
     }
 
-    public synchronized Frame advanceTo(long index) throws IOException {
-        if(cancelled.get())throw new IOException("Cancelled");
-        index=Math.max(0,Math.min(count-1,index));
-        if(index>current.index())current=readCached(index);
-        return current;
-    }
-
-    private Frame readCached(long index)throws IOException {
-        if(cancelled.get())throw new IOException("Cancelled");
-        // Bulk read rather than thousands of unbuffered readDouble syscalls.
-        int bytes=Math.toIntExact(offsets[(int)index+1]-offsets[(int)index]);
-        byte[] data=new byte[bytes];playbackReader.seek(offsets[(int)index]);playbackReader.readFully(data);
-        try(var input=new DataInputStream(new ByteArrayInputStream(data))) {
-            long frameIndex=input.readLong();int size=input.readInt();double height=input.readDouble();
-            var shapes=new ArrayList<Shape>(size);double[] bottoms=new double[size];
-            for(int i=0;i<size;i++) {
-                if((i&255)==0 && cancelled.get())throw new IOException("Cancelled");
-                shapes.add(new Shape(input.readLong(),input.readInt(),input.readDouble(),input.readDouble(),input.readDouble(),input.readDouble()));
-                bottoms[i]=input.readDouble();
+    public synchronized SceneTimeline.Frame advanceTo(long index) throws IOException {
+        if (this.cancelled.get()) {
+            throw new IOException("Cancelled");
+        } else {
+            index = Math.max(0L, Math.min(this.count - 1L, index));
+            if (index != this.current.index()) {
+                this.current = this.readCached(index);
             }
-            return new Frame(frameIndex,List.copyOf(shapes),bottoms,height);
+
+            return this.current;
         }
     }
 
-    private void open() throws IOException { reader=Files.newBufferedReader(folder.resolve("frames.jsonl")); nextIndex=0;textCursor=textLength=0; }
-    private Frame readFrame() throws IOException {
-        if(cancelled.get()) throw new IOException("Cancelled");
-        StringBuilder line=new StringBuilder();
-        boolean end=false;
-        while(!end) {
-            if(cancelled.get())throw new IOException("Cancelled");
-            if(textCursor==textLength) {
-                textLength=reader.read(textBuffer);textCursor=0;
-                if(textLength<0) {
-                    if(line.isEmpty())return null;
-                    throw new IOException("Incomplete frame line");
+    private SceneTimeline.Frame readCached(long index) throws IOException {
+        if (this.cancelled.get()) {
+            throw new IOException("Cancelled");
+        } else {
+            int bytes = Math.toIntExact(this.offsets[(int)index + 1] - this.offsets[(int)index]);
+            byte[] data = new byte[bytes];
+            this.playbackReader.seek(this.offsets[(int)index]);
+            this.playbackReader.readFully(data);
+
+            SceneTimeline.Frame var16;
+            try (DataInputStream input = new DataInputStream(new ByteArrayInputStream(data))) {
+                long frameIndex = input.readLong();
+                int size = input.readInt();
+                double height = input.readDouble();
+                ArrayList<SceneTimeline.Shape> shapes = new ArrayList<>(size);
+                double[] bottoms = new double[size];
+
+                for (int i = 0; i < size; i++) {
+                    if ((i & 0xFF) == 0 && this.cancelled.get()) {
+                        throw new IOException("Cancelled");
+                    }
+
+                    long id = input.readLong();
+                    int brush = input.readInt();
+                    double x = input.readDouble();
+                    double y = input.readDouble();
+                    double shapeSize = input.readDouble();
+                    double rotation = input.readDouble();
+                    bottoms[i] = input.readDouble();
+                    shapes.add(new SceneTimeline.Shape(id, brush, x, y, shapeSize, rotation, input.readInt()));
+                }
+
+                var16 = new SceneTimeline.Frame(frameIndex, List.copyOf(shapes), bottoms, height);
+            }
+
+            return var16;
+        }
+    }
+
+    private void open() throws IOException {
+        this.reader = Files.newBufferedReader(this.folder.resolve("frames.jsonl"));
+        this.nextIndex = 0L;
+        this.textCursor = this.textLength = 0;
+    }
+
+    private SceneTimeline.Frame readFrame(boolean decodeShapes, long playbackIndex) throws IOException {
+        if (this.cancelled.get()) {
+            throw new IOException("Cancelled");
+        } else {
+            StringBuilder line = new StringBuilder();
+            boolean end = false;
+
+            while (!end) {
+                if (this.cancelled.get()) {
+                    throw new IOException("Cancelled");
+                }
+
+                if (this.textCursor == this.textLength) {
+                    this.textLength = this.reader.read(this.textBuffer);
+                    this.textCursor = 0;
+                    if (this.textLength < 0) {
+                        if (line.isEmpty()) {
+                            return null;
+                        }
+
+                        throw new IOException("Incomplete frame line");
+                    }
+                }
+
+                int start = this.textCursor;
+
+                while (this.textCursor < this.textLength && this.textBuffer[this.textCursor] != '\n') {
+                    this.textCursor++;
+                }
+
+                int bytes = this.textCursor - start;
+                if (line.length() + bytes > 33554432) {
+                    throw new IOException("Frame exceeds safe decoder memory");
+                }
+
+                line.append(this.textBuffer, start, bytes);
+                if (this.textCursor < this.textLength) {
+                    this.textCursor++;
+                    end = true;
                 }
             }
-            int start=textCursor;
-            while(textCursor<textLength && textBuffer[textCursor]!='\n')textCursor++;
-            int bytes=textCursor-start;
-            if(line.length()+bytes>32*1024*1024)throw new IOException("Frame exceeds safe decoder memory");
-            line.append(textBuffer,start,bytes);
-            if(textCursor<textLength){textCursor++;end=true;}
+
+            JsonObject root = JsonParser.parseString(line.toString()).getAsJsonObject();
+            long index = root.get("frame_index").getAsLong();
+            if (index != this.nextIndex++) {
+                throw new IOException("Non-contiguous frame index");
+            } else if (Math.abs(value(root.get("time_seconds")) - (double)index / this.sourceFps) > 1.0E-6) {
+                throw new IOException("Invalid frame timestamp");
+            } else if (!decodeShapes) {
+                return new SceneTimeline.Frame(playbackIndex, List.of(), new double[0], 0.0);
+            } else {
+                ArrayList<SceneTimeline.Shape> result = new ArrayList<>();
+                HashSet<Long> ids = new HashSet<>();
+
+                for (JsonElement element : root.getAsJsonArray("shapes")) {
+                    JsonObject p = element.getAsJsonObject();
+                    long id = p.get("id").getAsLong();
+                    int brush = p.get("brush_index").getAsInt();
+                    if (id >= 0L && ids.add(id) && brush >= 0 && brush < this.brushes.length && this.brushes[brush] != null) {
+                        if (p.get("original_colors").getAsBoolean()
+                            && !(Math.abs(value(p.get("opacity")) - 1.0) > 1.0E-4)
+                            && !(Math.abs(value(p.get("hue_turns"))) > 1.0E-4)
+                            && !(Math.abs(value(p.get("saturation")) - 1.0) > 1.0E-4)
+                            && !(Math.abs(value(p.get("brightness")) - 1.0) > 1.0E-4)) {
+                            JsonArray size = p.getAsJsonArray("size_px");
+                            double sx = positive(size.get(0));
+                            double sy = positive(size.get(1));
+                            if (Math.abs(sx - sy) > sx * 0.001) {
+                                throw new IOException("Mobs require uniform scaling");
+                            }
+
+                            JsonArray pos = p.getAsJsonArray("center_px");
+                            double x = value(pos.get(0));
+                            double y = value(pos.get(1));
+                            if (!(x < 0.0) && !(y < 0.0) && !(x > this.width) && !(y > this.height)) {
+                                double rotation = value(p.get("rotation_radians"));
+                                if (this.frontView && Math.abs(Math.IEEEremainder(rotation, Math.PI * 2)) > 1.0E-4) {
+                                    throw new IOException("Front-view mob scenes require rotation disabled in TeekasFigure");
+                                }
+
+                                result.add(new SceneTimeline.Shape(id, brush, x, y, sx, this.frontView ? 0.0 : rotation, dyes(p)));
+                                continue;
+                            }
+
+                            throw new IOException("Placement is outside canvas");
+                        }
+
+                        throw new IOException("Evolved keyframes require real-mob settings: original colors, unchanged HSV and full opacity");
+                    }
+
+                    throw new IOException("Invalid ID or missing automatic mob mapping");
+                }
+
+                List<SceneTimeline.Shape> shapes = List.copyOf(result);
+                LayerPacker.Layout layout = LayerPacker.pack(shapes, this.brushes, this.footprints, this.width, this.height, this.cancelled);
+                return new SceneTimeline.Frame(playbackIndex, shapes, layout.bottoms(), layout.height());
+            }
         }
-        JsonObject root=JsonParser.parseString(line.toString()).getAsJsonObject();
-        long index=root.get("frame_index").getAsLong();
-        if(index!=nextIndex++) throw new IOException("Non-contiguous frame index");
-        if(Math.abs(value(root.get("time_seconds"))-index/fps)>1e-6) throw new IOException("Invalid frame timestamp");
-        ArrayList<Shape> result=new ArrayList<>(); HashSet<Long> ids=new HashSet<>();
-        for(JsonElement element:root.getAsJsonArray("shapes")) {
-            JsonObject p=element.getAsJsonObject(); long id=p.get("id").getAsLong(); int brush=p.get("brush_index").getAsInt();
-            if(id<0 || !ids.add(id) || brush<0 || brush>=brushes.length || brushes[brush]==null) throw new IOException("Invalid ID or missing automatic mob mapping");
-            if(!p.get("original_colors").getAsBoolean() || Math.abs(value(p.get("opacity"))-1)>1e-4 || Math.abs(value(p.get("hue_turns")))>1e-4 || Math.abs(value(p.get("saturation"))-1)>1e-4 || Math.abs(value(p.get("brightness"))-1)>1e-4)
-                throw new IOException("Use real-mob settings: original colors, unchanged HSV, no opacity or fade interpolation");
-            JsonArray size=p.getAsJsonArray("size_px"); double sx=positive(size.get(0)),sy=positive(size.get(1));
-            if(Math.abs(sx-sy)>sx*0.001) throw new IOException("Mobs require uniform scaling");
-            JsonArray pos=p.getAsJsonArray("center_px");
-            double x=value(pos.get(0)),y=value(pos.get(1));
-            if(x<0 || y<0 || x>width || y>height) throw new IOException("Placement is outside canvas");
-            double rotation=value(p.get("rotation_radians"));
-            if(view==View.FRONT && Math.abs(rotation)>1e-4)throw new IOException("Front-view mobs require rotation to be disabled");
-            result.add(new Shape(id,brush,x,y,sx,rotation));
+    }
+
+    private static int dyes(JsonObject shape) throws IOException {
+        if (!shape.has("dyes")) {
+            return -1;
         }
-        var shapes=List.copyOf(result);
-        var layout=LayerPacker.pack(shapes,brushes,footprints,width,height,cancelled);
-        return new Frame(index,shapes,layout.bottoms(),layout.height());
+
+        JsonArray dyes = shape.getAsJsonArray("dyes");
+        if (dyes.size() != 2) {
+            throw new IOException("Expected a body and a pattern dye");
+        }
+
+        int body = dyes.get(0).getAsInt();
+        int pattern = dyes.get(1).getAsInt();
+        if (body < 0 || body > 15 || pattern < 0 || pattern > 15) {
+            throw new IOException("Unknown dye id");
+        }
+
+        return body | pattern << 4;
     }
 
     public static double value(JsonElement p) throws IOException {
-        if(p==null || !p.isJsonPrimitive() || !p.getAsJsonPrimitive().isNumber()) throw new IOException("Expected a number");
-        double v=p.getAsDouble(); if(!Double.isFinite(v)) throw new IOException("Non-finite value"); return v;
+        if (p != null && p.isJsonPrimitive() && p.getAsJsonPrimitive().isNumber()) {
+            double v = p.getAsDouble();
+            if (!Double.isFinite(v)) {
+                throw new IOException("Non-finite value");
+            } else {
+                return v;
+            }
+        } else {
+            throw new IOException("Expected a number");
+        }
     }
-    public static double positive(JsonElement p) throws IOException { double v=value(p); if(v<=0) throw new IOException("Expected positive value"); return v; }
-    private static String readText(Path path,int max) throws IOException {
-        if(Files.size(path)>max) throw new IOException("Metadata exceeds safe memory limit");
-        return Files.readString(path);
+
+    public static double positive(JsonElement p) throws IOException {
+        double v = value(p);
+        if (v <= 0.0) {
+            throw new IOException("Expected positive value");
+        } else {
+            return v;
+        }
     }
-    private static JsonObject readObject(Path path,int max) throws IOException { return JsonParser.parseString(readText(path,max)).getAsJsonObject(); }
-    public void cancel(){cancelled.set(true);}
-    @Override public synchronized void close() throws IOException {
-        cancel();
-        try {if(reader!=null)reader.close();}
-        finally {try{if(playbackReader!=null)playbackReader.close();}finally{if(playbackCache!=null)Files.deleteIfExists(playbackCache);}}
+
+    private static String readText(Path path, int max) throws IOException {
+        if (Files.size(path) > (long)max) {
+            throw new IOException("Metadata exceeds safe memory limit");
+        } else {
+            return Files.readString(path);
+        }
+    }
+
+    private static JsonObject readObject(Path path, int max) throws IOException {
+        return JsonParser.parseString(readText(path, max)).getAsJsonObject();
+    }
+
+    public void cancel() {
+        this.cancelled.set(true);
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        this.cancel();
+
+        try {
+            if (this.reader != null) {
+                this.reader.close();
+            }
+        } finally {
+            try {
+                if (this.playbackReader != null) {
+                    this.playbackReader.close();
+                }
+            } finally {
+                if (this.playbackCache != null) {
+                    Files.deleteIfExists(this.playbackCache);
+                }
+            }
+        }
+    }
+
+    /**
+     * {@code color}, {@code pattern} and {@code variant} name the vanilla dye, tropical fish pattern
+     * and natural look the brush was captured with, or are empty.
+     */
+    public static record Brush(
+        String type, double span, double yaw, double depth, double minDepth, double pivotX, double pivotY, double pivotZ, String pose, String color, String pattern,
+        String variant
+    ) {
+    }
+
+    public static record Frame(long index, List<SceneTimeline.Shape> shapes, double[] bottoms, double height) {
+    }
+
+    /** {@code dyes}: a two-tone mob's body and pattern dye ids as {@code body | pattern << 4}, or -1. */
+    public static record Shape(long id, int brush, double x, double y, double size, double rotation, int dyes) {
     }
 }

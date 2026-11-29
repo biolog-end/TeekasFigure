@@ -1,4 +1,5 @@
 //! Import Fabric's capture packages and retain model geometry through scene export.
+use crate::algorithm::brush_variants::LAYER_FOLDER;
 use serde_json::{json, Value};
 #[cfg(test)]
 #[path = "mob_library_tests.rs"]
@@ -129,6 +130,16 @@ pub fn import_set(base: &Path, source: &Path, resolution: u32) -> Result<Importe
         let report = super::library::import(&stage, &paths, true, resolution);
         if !report.errors.is_empty() || report.imported != paths.len() {
             return Err(report.message());
+        }
+        // Captures that split two-tone brushes into layers keep their names.
+        let layers = source.join(LAYER_FOLDER);
+        for path in &paths {
+            let name = path.file_name().unwrap_or_default();
+            if layers.join(name).is_file() {
+                fs::create_dir_all(stage.join(LAYER_FOLDER)).map_err(|e| e.to_string())?;
+                fs::copy(layers.join(name), stage.join(LAYER_FOLDER).join(name))
+                    .map_err(|e| e.to_string())?;
+            }
         }
         fs::write(
             stage.join("mob_mapping.json"),

@@ -55,6 +55,20 @@ fn imports_separate_library_and_maps_loaded_subset_in_actual_order() {
 }
 
 #[test]
+fn layer_captures_of_two_tone_brushes_are_imported() {
+    let p = fixture();
+    let layers = p.join("external").join(LAYER_FOLDER);
+    fs::create_dir_all(&layers).unwrap();
+    fs::write(layers.join("minecraft__cow.png"), b"layer").unwrap();
+    fs::write(layers.join("minecraft__pig.png"), b"no such brush").unwrap();
+    let imported = import_set(&p.join("app"), &p.join("external"), 16).unwrap();
+    let root = p.join("app/frame_sets").join(imported.name).join(LAYER_FOLDER);
+    assert_eq!(fs::read(root.join("minecraft__cow.png")).unwrap(), b"layer");
+    assert!(!root.join("minecraft__pig.png").exists());
+    fs::remove_dir_all(p).unwrap();
+}
+
+#[test]
 fn front_export_is_imported_and_keeps_its_view_in_scene_mapping() {
     let p = fixture();
     let mut mapping = read_mapping(&p.join("external")).unwrap();

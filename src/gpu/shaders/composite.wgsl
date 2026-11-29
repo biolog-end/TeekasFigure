@@ -17,8 +17,9 @@ struct CandidateParams {
     hue_shift: f32,
     saturation_scale: f32,
     brightness_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
+    cover_layer: f32,
+    // Two-tone brushes: pattern layer color, 0xRRGGBB.
+    pattern_color: u32,
 }
 
 @group(0) @binding(0) var shapes: texture_2d_array<f32>;
@@ -140,7 +141,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // Color: either keep the shape's ORIGINAL texture color (use_original_color)
     // or tint the candidate's (r, g, b) by the grayscale luminance (classic mode).
     var out_color: vec3<f32>;
-    if (candidate.use_original_color > 0.5) {
+    if (candidate.use_original_color > 1.5) {
+        // Two-tone: red = body shade, green = pattern shade.
+        out_color = shape_color.r * vec3<f32>(candidate.r, candidate.g, candidate.b)
+            + shape_color.g * unpack4x8unorm(candidate.pattern_color).zyx;
+    } else if (candidate.use_original_color > 0.5) {
         out_color = evolve_original_color(shape_color.rgb, candidate.hue_shift, candidate.saturation_scale, candidate.brightness_scale);
     } else {
         let luminance = shape_color.r; // grayscale, so r=g=b

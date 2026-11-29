@@ -1,5 +1,8 @@
-accessWidener v2 named
-accessible method net/minecraft/entity/decoration/DisplayEntity setTransformation (Lnet/minecraft/util/math/AffineTransformation;)V
-accessible method net/minecraft/entity/decoration/DisplayEntity setViewRange (F)V
-accessible method net/minecraft/entity/decoration/DisplayEntity setBrightness (Lnet/minecraft/entity/decoration/Brightness;)V
-accessible method net/minecraft/entity/decoration/DisplayEntity$BlockDisplayEntity setBlockState (Lnet/minecraft/block/BlockState;)V
+accessWidener	v2	named
+accessible	method	net/minecraft/entity/decoration/DisplayEntity	setTransformation	(Lnet/minecraft/util/math/AffineTransformation;)V
+accessible	method	net/minecraft/entity/decoration/DisplayEntity	setViewRange	(F)V
+accessible	method	net/minecraft/entity/decoration/DisplayEntity	setBrightness	(Lnet/minecraft/entity/decoration/Brightness;)V
+accessible	method	net/minecraft/entity/decoration/DisplayEntity$BlockDisplayEntity	setBlockState	(Lnet/minecraft/block/BlockState;)V
+accessible	field	net/minecraft/server/world/ServerChunkLoadingManager	entityTrackers	Lit/unimi/dsi/fastutil/ints/Int2ObjectMap;
+accessible	class	net/minecraft/server/world/ServerChunkLoadingManager$EntityTracker
+accessible	field	net/minecraft/server/world/ServerChunkLoadingManager$EntityTracker	entry	Lnet/minecraft/server/network/EntityTrackerEntry;

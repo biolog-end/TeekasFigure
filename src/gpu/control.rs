@@ -6,6 +6,11 @@ pub struct WorkControl {
     pub paused: AtomicBool,
     pub cancelled: AtomicBool,
     pub snapshot: AtomicBool,
+    /// Set from the UI when the user wants a partial MP4 (and, if `export_scene`
+    /// is on, a Minecraft scene snapshot) made from whatever video frames the
+    /// generator has already committed to disk. The worker drains the flag at
+    /// its next checkpoint and auto-pauses once the job finishes.
+    pub partial_video_requested: AtomicBool,
     pub evaluated: AtomicU64,
     pub evaluation_ns: AtomicU64,
     pub generations: AtomicU64,

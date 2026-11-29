@@ -1,5 +1,9 @@
 mod algorithm;
 mod app;
+#[cfg(test)]
+mod bench_image;
+#[cfg(test)]
+mod bench_video;
 mod error;
 mod gpu;
 mod io;

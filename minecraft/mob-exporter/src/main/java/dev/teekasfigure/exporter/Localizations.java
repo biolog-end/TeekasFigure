@@ -1,18 +1,45 @@
 package dev.teekasfigure.exporter;
-import com.google.gson.*;
-import java.io.*;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.util.*;
-/** Bundled fallbacks work without Fabric API's resource-pack loader. */
+import java.util.HashMap;
+import java.util.Map;
+
 public final class Localizations {
-    private static final Map<String,String> EN=load("en_us"),RU=load("ru_ru");
-    private static Map<String,String> load(String locale) {
-        String path="/assets/teekasfigure_mob_exporter/lang/"+locale+".json";
-        try(var stream=Localizations.class.getResourceAsStream(path)) {
-            if(stream==null)throw new IOException("Missing bundled translations: "+path);
-            var root=JsonParser.parseReader(new InputStreamReader(stream,StandardCharsets.UTF_8)).getAsJsonObject();
-            Map<String,String> result=new HashMap<>();root.entrySet().forEach(e -> result.put(e.getKey(),e.getValue().getAsString()));return Map.copyOf(result);
-        } catch(IOException error){throw new IllegalStateException(error);}
+    private static final Map<String, String> EN = load("en_us");
+    private static final Map<String, String> RU = load("ru_ru");
+
+    public Localizations() {
     }
-    public static String fallback(String key,String locale){return (locale!=null && locale.startsWith("ru")?RU:EN).getOrDefault(key,EN.getOrDefault(key,"TeekasFigure"));}
+
+    private static Map<String, String> load(String locale) {
+        String path = "/assets/teekasfigure_mob_exporter/lang/" + locale + ".json";
+
+        try {
+            Map var5;
+            try (InputStream stream = Localizations.class.getResourceAsStream(path)) {
+                if (stream == null) {
+                    throw new IOException("Missing bundled translations: " + path);
+                }
+
+                JsonObject root = JsonParser.parseReader(new InputStreamReader(stream, StandardCharsets.UTF_8)).getAsJsonObject();
+                Map<String, String> result = new HashMap<>();
+                root.entrySet().forEach(e -> result.put((String)e.getKey(), ((JsonElement)e.getValue()).getAsString()));
+                var5 = Map.copyOf(result);
+            }
+
+            return var5;
+        } catch (IOException var8) {
+            throw new IllegalStateException(var8);
+        }
+    }
+
+    public static String fallback(String key, String locale) {
+        return (locale != null && locale.startsWith("ru") ? RU : EN).getOrDefault(key, EN.getOrDefault(key, "TeekasFigure"));
+    }
 }

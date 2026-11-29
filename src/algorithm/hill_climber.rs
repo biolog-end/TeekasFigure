@@ -2,11 +2,13 @@
 
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
 
 use crate::gpu::GpuContext;
 use crate::settings::Settings;
 use crate::types::{CandidateParams, GenerationState, StepResult};
 
+use super::grid_search::{GridConfig, GridSearch};
 use super::CandidateGenerator;
 
 /// Evolutionary shape placer that uses tournament selection and mutation.
@@ -31,6 +33,10 @@ pub struct HillClimber {
     consecutive_rejections: u32,
     /// Per-shape-texture penalty for diversity mode (indexed by shape_index)
     pub shape_penalties: Vec<f32>,
+    /// Place shapes by grid search instead of the evolution.
+    pub use_grid: bool,
+    /// Laid out against the canvas on the first grid step.
+    grid: Option<GridSearch>,
 }
 
 impl HillClimber {
@@ -42,6 +48,8 @@ impl HillClimber {
             rng: SmallRng::from_entropy(),
             consecutive_rejections: 0,
             shape_penalties: Vec::new(),
+            use_grid: false,
+            grid: None,
         }
     }
 
@@ -73,25 +81,17 @@ impl HillClimber {
             self.state = GenerationState::Completed;
             return StepResult::Completed;
         }
+        if self.use_grid {
+            return self.grid_step(gpu, settings);
+        }
 
         // Generate initial population
-        let mut population = generator.generate_batch(
-            settings.batch_size,
-            self.placed_shapes,
-            gpu.canvas_size,
-            gpu.num_shapes,
-        );
+        aim_at_error(gpu, generator);
+        let population =
+            generator.generate_batch(settings.batch_size, gpu.canvas_size, gpu.num_shapes);
 
         if population.is_empty() {
             return StepResult::Rejected;
-        }
-
-        // Assign colors based on target image (average color under shape area)
-        for candidate in population.iter_mut() {
-            let (r, g, b) = generator.sample_color_at(candidate.x as u32, candidate.y as u32);
-            candidate.r = r;
-            candidate.g = g;
-            candidate.b = b;
         }
 
         let mut population = CachedPopulation::new(population);
@@ -106,14 +106,14 @@ impl HillClimber {
             self.shape_penalties.resize(gpu.num_shapes as usize, 0.0);
         }
 
-        for _gen in 0..settings.num_generations {
+        for generation in 0..settings.num_generations {
             if !gpu.control.checkpoint() {
                 return StepResult::Completed;
             }
             gpu.control
                 .generations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(scores) = population.evaluate_with(|fresh| gpu.evaluate_candidates(fresh))
+            let Some(scores) = population.evaluate_with(|fresh| gpu.evaluate_and_solve(fresh))
             else {
                 return StepResult::Completed;
             };
@@ -159,11 +159,12 @@ impl HillClimber {
                 generator,
                 settings,
                 &mut self.rng,
+                generation,
             );
         }
 
         // Final evaluation of the last generation
-        let Some(scores) = population.evaluate_with(|fresh| gpu.evaluate_candidates(fresh)) else {
+        let Some(scores) = population.evaluate_with(|fresh| gpu.evaluate_and_solve(fresh)) else {
             return StepResult::Completed;
         };
         if !gpu.control.checkpoint() {
@@ -229,6 +230,28 @@ impl HillClimber {
             }
         }
     }
+
+    /// The grid already weighs every option, so its first miss ends the run.
+    fn grid_step(&mut self, gpu: &GpuContext, settings: &Settings) -> StepResult {
+        let config = GridConfig::default();
+        let grid = self
+            .grid
+            .get_or_insert_with(|| GridSearch::new(gpu, settings, &config));
+        match grid.step(gpu, settings, &config) {
+            StepResult::Accepted(shape) => {
+                self.placed_shapes += 1;
+                gpu.control.placed.store(
+                    u64::from(self.placed_shapes),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                StepResult::Accepted(shape)
+            }
+            _ => {
+                self.state = GenerationState::Completed;
+                StepResult::Completed
+            }
+        }
+    }
 }
 
 /// Scores live only for one placement/rebirth search, never across canvas edits.
@@ -244,26 +267,30 @@ impl CachedPopulation {
         }
     }
 
+    /// `evaluate` may rewrite the candidates it scores (solved colors); the
+    /// population keeps what it wrote.
     fn evaluate_with(
         &mut self,
-        evaluate: impl FnOnce(&[CandidateParams]) -> Vec<f32>,
+        evaluate: impl FnOnce(&mut [CandidateParams]) -> Vec<f32>,
     ) -> Option<Vec<f32>> {
-        let fresh: Vec<_> = self
+        let mut fresh: Vec<_> = self
             .candidates
             .iter()
             .zip(&self.scores)
             .filter_map(|(candidate, score)| score.is_none().then_some(*candidate))
             .collect();
         if !fresh.is_empty() {
-            let scores = evaluate(&fresh);
+            let scores = evaluate(&mut fresh);
             // Cancellation can return an incomplete evaluation. Never cache it.
             if scores.len() != fresh.len() {
                 return None;
             }
             let mut scores = scores.into_iter();
-            for score in &mut self.scores {
+            let mut fresh = fresh.into_iter();
+            for (score, candidate) in self.scores.iter_mut().zip(&mut self.candidates) {
                 if score.is_none() {
                     *score = scores.next();
+                    *candidate = fresh.next().unwrap();
                 }
             }
         }
@@ -277,10 +304,12 @@ impl CachedPopulation {
         generator: &CandidateGenerator,
         settings: &Settings,
         rng: &mut SmallRng,
+        generation: u32,
     ) -> Self {
         let capacity = survivors.len() * (1 + settings.children_per_parent as usize);
         let mut candidates = Vec::with_capacity(capacity);
         let mut scores = Vec::with_capacity(capacity);
+        let step = mutation_step(generation, settings.num_generations);
         for &index in survivors {
             let parent = self.candidates[index];
             candidates.push(parent);
@@ -292,16 +321,25 @@ impl CachedPopulation {
                     generator,
                     settings,
                     rng,
+                    step,
                 ));
                 scores.push(None);
             }
         }
+        generator.recolor_all(
+            candidates
+                .par_iter_mut()
+                .zip(&scores)
+                .filter(|(_, score)| score.is_none())
+                .map(|(child, _)| child),
+        );
         Self { candidates, scores }
     }
 }
 
 /// Mutate a candidate: small random changes to position, rotation, scale, alpha.
-/// Color is re-sampled from target at the new position.
+/// Color is re-sampled from target at the new position; mob colors are left
+/// to `CandidateGenerator::recolor_all`.
 ///
 /// Free function (takes an explicit `rng`) so the initial hill-climbing
 /// placement and video rebirth share the exact same mutation behaviour.
@@ -311,30 +349,33 @@ pub fn mutate_candidate(
     generator: &CandidateGenerator,
     settings: &Settings,
     rng: &mut SmallRng,
+    step: f32,
 ) -> CandidateParams {
     let (cw, ch) = canvas_size;
 
-    // Position: ±10% of canvas size
-    let dx = rng.gen_range(-(cw as f32 * 0.1)..=(cw as f32 * 0.1));
-    let dy = rng.gen_range(-(ch as f32 * 0.1)..=(ch as f32 * 0.1));
+    // Position: ±10% of canvas size at a full step
+    let reach_x = cw as f32 * 0.1 * step;
+    let reach_y = ch as f32 * 0.1 * step;
+    let dx = rng.gen_range(-reach_x..=reach_x);
+    let dy = rng.gen_range(-reach_y..=reach_y);
     let new_x = (parent.x + dx).clamp(0.0, (cw - 1) as f32);
     let new_y = (parent.y + dy).clamp(0.0, (ch - 1) as f32);
 
-    // Rotation: ±0.5 radians
+    // Rotation: ±0.5 radians at a full step
     let new_rotation = if settings.evolve_rotation {
-        let dr = rng.gen_range(-0.5_f32..=0.5);
+        let dr = rng.gen_range(-0.5_f32..=0.5) * step;
         (parent.rotation + dr).rem_euclid(std::f32::consts::TAU)
     } else {
         0.0
     };
 
-    // Scale: ±30% (multiplicative) on the X axis.
-    let scale_factor = rng.gen_range(0.7_f32..=1.3);
+    // Scale: ±30% (multiplicative) on the X axis at a full step.
+    let scale_factor = 1.0 + rng.gen_range(-0.3_f32..=0.3) * step;
     let new_scale = (parent.scale * scale_factor).clamp(settings.scale_min, settings.scale_max);
     // Y axis: mutated independently when non-uniform scaling is on (lets the
     // shape stretch/squash); otherwise it follows the X scale (uniform).
     let new_scale_y = if settings.evolve_non_uniform_scale {
-        let scale_factor_y = rng.gen_range(0.7_f32..=1.3);
+        let scale_factor_y = 1.0 + rng.gen_range(-0.3_f32..=0.3) * step;
         (parent.scale_y * scale_factor_y).clamp(settings.scale_min, settings.scale_max)
     } else {
         new_scale
@@ -342,7 +383,7 @@ pub fn mutate_candidate(
 
     // Alpha: ±0.2 (or fixed at 1.0 if opacity evolution is disabled)
     let new_alpha = if settings.evolve_opacity {
-        let da = rng.gen_range(-0.2_f32..=0.2);
+        let da = rng.gen_range(-0.2_f32..=0.2) * step;
         (parent.alpha + da).clamp(0.1, 1.0)
     } else {
         1.0
@@ -355,26 +396,26 @@ pub fn mutate_candidate(
     // Hue/saturation: only nudged in real-color mode with the matching toggle on;
     // otherwise the parent's neutral value is kept verbatim.
     let new_hue_shift = if settings.evolve_hue {
-        let dh = rng.gen_range(-0.05_f32..=0.05);
+        let dh = rng.gen_range(-0.05_f32..=0.05) * step;
         (parent.hue_shift + dh).rem_euclid(1.0)
     } else {
         parent.hue_shift
     };
     let new_saturation_scale = if settings.evolve_saturation {
-        let sf = rng.gen_range(0.9_f32..=1.1);
+        let sf = 1.0 + rng.gen_range(-0.1_f32..=0.1) * step;
         (parent.saturation_scale * sf).clamp(0.0, 2.0)
     } else {
         parent.saturation_scale
     };
 
     let new_brightness_scale = if settings.evolve_brightness {
-        let bf = rng.gen_range(0.9_f32..=1.1);
+        let bf = 1.0 + rng.gen_range(-0.1_f32..=0.1) * step;
         (parent.brightness_scale * bf).clamp(0.2, 2.0)
     } else {
         parent.brightness_scale
     };
 
-    CandidateParams {
+    let mut child = CandidateParams {
         shape_index: parent.shape_index,
         x: new_x,
         y: new_y,
@@ -389,7 +430,29 @@ pub fn mutate_candidate(
         hue_shift: new_hue_shift,
         saturation_scale: new_saturation_scale,
         brightness_scale: new_brightness_scale,
-        _padding: [0.0; 2],
+        cover_layer: 0.0,
+        pattern_color: parent.pattern_color,
+    };
+    if let Some(similar) = generator.similar_shape(parent.shape_index, step, rng) {
+        // A two-tone parent's dyes do not fit another mob; recoloring picks its own.
+        child.shape_index = similar;
+        child.use_original_color = if settings.use_original_colors { 1.0 } else { 0.0 };
+        child.pattern_color = 0;
+    }
+    child
+}
+
+/// Fraction of the full mutation ranges a child of `generation` may use:
+/// wide moves while the search is still exploring, fine adjustment at the end.
+fn mutation_step(generation: u32, total: u32) -> f32 {
+    0.15_f32.powf(generation as f32 / total.max(1) as f32)
+}
+
+/// Read the canvas back so the generator aims new candidates at what it
+/// still gets wrong. A failed readback just keeps the previous aim.
+fn aim_at_error(gpu: &GpuContext, generator: &mut CandidateGenerator) {
+    if let Ok(canvas) = crate::io::output::read_canvas_image(gpu) {
+        generator.set_canvas(canvas.as_raw());
     }
 }
 
@@ -399,6 +462,10 @@ fn top_indices_by_score(scores: &[f32], n: usize) -> Vec<usize> {
     indexed.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     indexed.iter().take(n).map(|(i, _)| *i).collect()
 }
+
+/// Best-so-far score after each generation of every search (profiling aid).
+#[cfg(test)]
+pub static SEARCH_TRACE: std::sync::Mutex<Vec<Vec<f32>>> = std::sync::Mutex::new(Vec::new());
 
 /// Run ONE full evolutionary search against the current canvas and return the
 /// best candidate found plus its fitness (delta error; negative = improves the
@@ -412,47 +479,124 @@ fn top_indices_by_score(scores: &[f32], n: usize) -> Vec<usize> {
 /// caller decides whether to place the result. Used by video rebirth so a shape
 /// born to replace a dead one evolves exactly like an originally-placed shape.
 ///
-/// `placed_shapes` only feeds the generator's adaptive scale (pass 0 for the
-/// full `scale_min..scale_max` range, e.g. when filling fresh gaps in video).
+/// Returns the winner followed by up to `limit - 1` runners-up, best first.
+/// None of them can overlap another, so every score stays valid after the
+/// better ones are composited. Empty when the search was cancelled.
+pub fn evolve_candidates(
+    gpu: &GpuContext,
+    generator: &mut CandidateGenerator,
+    settings: &Settings,
+    rng: &mut SmallRng,
+    limit: usize,
+) -> Vec<(CandidateParams, f32)> {
+    let mut found = Vec::new();
+    if evolve_into(gpu, generator, settings, rng, limit, Vec::new(), &mut found).is_none() {
+        found.clear();
+    }
+    found
+}
+
+/// `evolve_candidates` whose first population starts with `seeds`; random
+/// candidates fill the rest of the batch.
+pub fn evolve_seeded(
+    gpu: &GpuContext,
+    generator: &mut CandidateGenerator,
+    settings: &Settings,
+    rng: &mut SmallRng,
+    seeds: Vec<CandidateParams>,
+) -> Option<(CandidateParams, f32)> {
+    let mut found = Vec::new();
+    evolve_into(gpu, generator, settings, rng, 1, seeds, &mut found)?;
+    found.into_iter().next()
+}
+
+/// The winner of `evolve_candidates` alone.
 pub fn evolve_best_candidate(
     gpu: &GpuContext,
     generator: &mut CandidateGenerator,
     settings: &Settings,
-    placed_shapes: u32,
     rng: &mut SmallRng,
 ) -> Option<(CandidateParams, f32)> {
-    // Initial random population.
-    let mut population = generator.generate_batch(
-        settings.batch_size,
-        placed_shapes,
-        gpu.canvas_size,
-        gpu.num_shapes,
+    evolve_candidates(gpu, generator, settings, rng, 1)
+        .into_iter()
+        .next()
+}
+
+/// True when the two sprites cannot share a pixel (bounding circles apart).
+fn apart(a: &CandidateParams, b: &CandidateParams, shape_resolution: u32) -> bool {
+    let radius = |c: &CandidateParams| {
+        0.5 * shape_resolution as f32 * (c.scale * c.scale + c.scale_y * c.scale_y).sqrt()
+    };
+    let (dx, dy) = (a.x - b.x, a.y - b.y);
+    (dx * dx + dy * dy).sqrt() > radius(a) + radius(b) + 1.0
+}
+
+/// How many of a generation's best candidates may enter `found`.
+const REMEMBERED_PER_GENERATION: usize = 64;
+
+/// Merge a generation into `found`: the best `limit` candidates seen so far
+/// that keep clear of every better one. `ranked` lists the generation's
+/// candidates best first.
+fn remember_best(
+    found: &mut Vec<(CandidateParams, f32)>,
+    candidates: &[CandidateParams],
+    scores: &[f32],
+    ranked: &[usize],
+    limit: usize,
+    shape_resolution: u32,
+) {
+    let mut pool = std::mem::take(found);
+    pool.extend(
+        ranked
+            .iter()
+            .take(REMEMBERED_PER_GENERATION)
+            .map(|&i| (candidates[i], scores[i])),
     );
+    pool.sort_by(|a, b| a.1.total_cmp(&b.1));
+    for entry in pool {
+        if found.len() == limit {
+            break;
+        }
+        if found
+            .iter()
+            .all(|kept| apart(&kept.0, &entry.0, shape_resolution))
+        {
+            found.push(entry);
+        }
+    }
+}
+
+fn evolve_into(
+    gpu: &GpuContext,
+    generator: &mut CandidateGenerator,
+    settings: &Settings,
+    rng: &mut SmallRng,
+    limit: usize,
+    mut population: Vec<CandidateParams>,
+    found: &mut Vec<(CandidateParams, f32)>,
+) -> Option<()> {
+    aim_at_error(gpu, generator);
+    let random = settings.batch_size.saturating_sub(population.len() as u32);
+    population.extend(generator.generate_batch(random, gpu.canvas_size, gpu.num_shapes));
     if population.is_empty() {
         return None;
-    }
-
-    // Assign colors based on the target at each candidate's position.
-    for candidate in population.iter_mut() {
-        let (r, g, b) = generator.sample_color_at(candidate.x as u32, candidate.y as u32);
-        candidate.r = r;
-        candidate.g = g;
-        candidate.b = b;
     }
 
     let mut population = CachedPopulation::new(population);
     let mut best_candidate: Option<CandidateParams> = None;
     let mut best_score = f32::MAX;
     gpu.control.begin_search(settings.num_generations);
+    #[cfg(test)]
+    let mut trace: Vec<f32> = Vec::new();
 
-    for _gen in 0..settings.num_generations {
+    for generation in 0..settings.num_generations {
         if !gpu.control.checkpoint() {
             return None;
         }
         gpu.control
             .generations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let scores = population.evaluate_with(|fresh| gpu.evaluate_candidates(fresh))?;
+        let scores = population.evaluate_with(|fresh| gpu.evaluate_and_solve(fresh))?;
         if !gpu.control.checkpoint() {
             return None;
         }
@@ -465,14 +609,25 @@ pub fn evolve_best_candidate(
         }
 
         gpu.control.searched(best_score);
+        #[cfg(test)]
+        trace.push(best_score);
         let num_survivors =
             ((population.candidates.len() as f32 * settings.survival_rate) as usize).max(1);
         let survivors = top_indices_by_score(&scores, num_survivors);
-        population = population.breed(&survivors, gpu.canvas_size, generator, settings, rng);
+        remember_best(
+            found,
+            &population.candidates,
+            &scores,
+            &survivors,
+            limit,
+            gpu.shape_resolution,
+        );
+        population =
+            population.breed(&survivors, gpu.canvas_size, generator, settings, rng, generation);
     }
 
     // Final evaluation of the last generation.
-    let scores = population.evaluate_with(|fresh| gpu.evaluate_candidates(fresh))?;
+    let scores = population.evaluate_with(|fresh| gpu.evaluate_and_solve(fresh))?;
     if !gpu.control.checkpoint() {
         return None;
     }
@@ -483,8 +638,23 @@ pub fn evolve_best_candidate(
         }
     }
 
+    let ranked = top_indices_by_score(&scores, REMEMBERED_PER_GENERATION);
+    remember_best(
+        found,
+        &population.candidates,
+        &scores,
+        &ranked,
+        limit,
+        gpu.shape_resolution,
+    );
+
     gpu.control.searched(best_score);
-    best_candidate.map(|c| (c, best_score))
+    #[cfg(test)]
+    {
+        trace.push(best_score);
+        SEARCH_TRACE.lock().unwrap().push(trace);
+    }
+    Some(())
 }
 
 /// Select the candidate with the lowest fitness score.
@@ -518,11 +688,12 @@ mod tests {
         };
         let mut generator =
             CandidateGenerator::new(settings.clone(), vec![180; 64 * 64 * 4], (64, 64));
-        let mut parent = generator.generate_batch(1, 0, (64, 64), 1)[0];
+        let mut parent = generator.generate_batch(1, (64, 64), 1)[0];
         parent.rotation = 1.5;
         let mut rng = SmallRng::seed_from_u64(42);
         for _ in 0..300 {
-            parent = mutate_candidate(&parent, (64, 64), &generator, &settings, &mut rng);
+            parent =
+                mutate_candidate(&parent, (64, 64), &generator, &settings, &mut rng, 1.0);
             assert_eq!(parent.rotation, 0.0);
         }
     }
@@ -539,7 +710,7 @@ mod tests {
             };
             let mut generator =
                 CandidateGenerator::new(settings.clone(), vec![180; 64 * 64 * 4], (64, 64));
-            let mut reference = generator.generate_batch(100, 0, (64, 64), 3);
+            let mut reference = generator.generate_batch(100, (64, 64), 3);
             let mut cached = CachedPopulation::new(reference.clone());
             let mut reference_rng = SmallRng::seed_from_u64(42);
             let mut cached_rng = reference_rng.clone();
@@ -577,18 +748,26 @@ mod tests {
                         let parent = reference[index];
                         next.push(parent);
                         for _ in 0..children {
+                            let step = mutation_step(pass, settings.num_generations);
                             next.push(mutate_candidate(
                                 &parent,
                                 (64, 64),
                                 &generator,
                                 &settings,
                                 &mut reference_rng,
+                                step,
                             ));
                         }
                     }
                     reference = next;
-                    cached =
-                        cached.breed(&survivors, (64, 64), &generator, &settings, &mut cached_rng);
+                    cached = cached.breed(
+                        &survivors,
+                        (64, 64),
+                        &generator,
+                        &settings,
+                        &mut cached_rng,
+                        pass,
+                    );
                 }
             }
             assert!(cached_count < full_count);
@@ -601,7 +780,7 @@ mod tests {
         }
         let settings = Settings::default();
         let mut generator = CandidateGenerator::new(settings, vec![255; 4], (1, 1));
-        let mut cancelled = CachedPopulation::new(generator.generate_batch(2, 0, (1, 1), 1));
+        let mut cancelled = CachedPopulation::new(generator.generate_batch(2, (1, 1), 1));
         assert!(cancelled.evaluate_with(|_| Vec::new()).is_none());
         assert!(cancelled.scores.iter().all(Option::is_none));
     }
@@ -643,15 +822,98 @@ mod tests {
             );
             assert_eq!(gpu.control.search_generation.load(Ordering::Relaxed), 11);
         }
-        assert!(evolve_best_candidate(
-            &gpu,
-            &mut generator,
-            &settings,
-            0,
-            &mut SmallRng::seed_from_u64(1)
-        )
-        .is_some());
+        assert_eq!(
+            evolve_candidates(
+                &gpu,
+                &mut generator,
+                &settings,
+                &mut SmallRng::seed_from_u64(1),
+                1
+            )
+            .len(),
+            1
+        );
         assert_eq!(gpu.control.evaluated.load(Ordering::Relaxed), 3000);
+    }
+
+    #[test]
+    #[ignore = "requires GPU; the grid mode places shapes and ends the run on its first miss"]
+    fn grid_mode_places_shapes_until_none_helps() {
+        use std::sync::atomic::Ordering;
+        let side = 48u32;
+        let settings = Settings {
+            shape_resolution: 16,
+            max_texture_size: side,
+            scale_min: 0.5,
+            scale_max: 3.0,
+            max_shapes: 40,
+            use_min_improvement: false,
+            ..Settings::default()
+        };
+        let target: Vec<u8> = (0..side * side)
+            .flat_map(|p| [(p % side * 5) as u8, (p / side * 5) as u8, 128, 255])
+            .collect();
+        let triangle = crate::types::ShapeLayer {
+            pixels: (0..16 * 16)
+                .flat_map(|p| [255, 255, 255, if p % 16 >= p / 16 { 255 } else { 0 }])
+                .collect(),
+        };
+        let mut gpu = GpuContext::new(&target, (side, side), &[triangle], &settings).unwrap();
+        gpu.solve_colors = true;
+        let error = |gpu: &GpuContext| -> f64 {
+            let canvas = crate::io::output::read_canvas_image(gpu).unwrap();
+            canvas
+                .as_raw()
+                .iter()
+                .zip(&target)
+                .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                .sum()
+        };
+        let blank = error(&gpu);
+        let mut generator = CandidateGenerator::new(settings.clone(), target.clone(), (side, side));
+        let mut climber = HillClimber::new();
+        climber.use_grid = true;
+        let mut placed = 0;
+        loop {
+            match climber.step(&gpu, &mut generator, &settings) {
+                StepResult::Accepted(_) => placed += 1,
+                StepResult::Completed => break,
+                StepResult::Rejected | StepResult::Error(_) => panic!("the grid never rejects"),
+            }
+        }
+        assert!(placed > 0);
+        assert_eq!(climber.placed_shapes, placed);
+        assert_eq!(gpu.control.placed.load(Ordering::Relaxed), u64::from(placed));
+        assert_eq!(climber.state, GenerationState::Completed);
+        assert_eq!(
+            gpu.control.search_generation.load(Ordering::Relaxed),
+            u64::from(GridConfig::default().generations) + 1
+        );
+        assert!(error(&gpu) < blank * 0.5, "{} vs {blank}", error(&gpu));
+    }
+
+    #[test]
+    fn remembered_candidates_are_the_best_that_keep_apart() {
+        let at = |x: f32| CandidateParams {
+            x,
+            y: 50.0,
+            scale: 0.1,
+            scale_y: 0.1,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        // Sprites of 12.8 px: 0 and 5 overlap, 60 and 200 are clear of both.
+        let candidates = [at(0.0), at(5.0), at(60.0), at(200.0)];
+        let scores = [-10.0, -9.0, -4.0, -6.0];
+        let ranked = [0, 1, 3, 2];
+        let mut found = Vec::new();
+        remember_best(&mut found, &candidates, &scores, &ranked, 2, 128);
+        let kept: Vec<f32> = found.iter().map(|entry| entry.0.x).collect();
+        assert_eq!(kept, [0.0, 200.0]);
+
+        // A later, better candidate replaces what it overlaps.
+        remember_best(&mut found, &[at(195.0)], &[-20.0], &[0], 2, 128);
+        let kept: Vec<(f32, f32)> = found.iter().map(|entry| (entry.0.x, entry.1)).collect();
+        assert_eq!(kept, [(195.0, -20.0), (0.0, -10.0)]);
     }
 
     #[test]

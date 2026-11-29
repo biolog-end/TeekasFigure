@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use image::imageops::FilterType;
 use log::warn;
 
+use crate::algorithm::brush_variants as variants;
 use crate::error::AppError;
 use crate::types::ShapeLayer;
 
@@ -96,7 +97,12 @@ pub fn load_with_sources(
     let mut sources = Vec::new();
 
     for path in &shape_paths {
-        match super::shape_conversion::open_bounded(path, crate::monitor::available_memory() / 3) {
+        let budget = crate::monitor::available_memory() / 3;
+        let opened = match variants::layer_capture(path).filter(|_| preserve_color) {
+            Some(layer) => open_two_tone(path, &layer, budget),
+            None => super::shape_conversion::open_bounded(path, budget).map_err(|e| e.to_string()),
+        };
+        match opened {
             Ok(img) => {
                 let resized = img.resize_exact(
                     shape_resolution,
@@ -127,6 +133,18 @@ pub fn load_with_sources(
     }
 
     Ok((layers, sources))
+}
+
+/// A two-tone brush from its capture and the one that splits it into layers.
+fn open_two_tone(path: &Path, layer: &Path, budget: u64) -> Result<image::DynamicImage, String> {
+    let open = |path: &Path| {
+        super::shape_conversion::open_bounded(path, budget / 2)
+            .map(|img| img.to_rgba8())
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    variants::encode_two_tone(&open(path)?, &open(layer)?)
+        .map(image::DynamicImage::ImageRgba8)
+        .ok_or_else(|| "its layer capture has another size".into())
 }
 
 /// Check if the texture array fits within the VRAM budget.
@@ -212,6 +230,29 @@ mod tests {
         assert_eq!(sources[1].file_name().unwrap(), "в.png");
         assert_eq!(layers[0].pixels[0], 31);
         assert_eq!(layers[1].pixels[0], 73);
+    }
+
+    #[test]
+    fn two_tone_brushes_load_split_into_layers_and_need_their_layer_capture() {
+        let set = tempfile::tempdir().unwrap();
+        let raw = set.path().join("raw_shapes");
+        let layers = set.path().join(variants::LAYER_FOLDER);
+        std::fs::create_dir_all(&raw).unwrap();
+        std::fs::create_dir_all(&layers).unwrap();
+        let white = image::RgbaImage::from_pixel(4, 4, image::Rgba([250, 200, 250, 255]));
+        let mut black = white.clone();
+        black.put_pixel(0, 0, image::Rgba([250, 10, 250, 255]));
+        for name in ["fish__pattern_kob.png", "fish__pattern_sunstreak.png"] {
+            white.save(raw.join(name)).unwrap();
+        }
+        black.save(layers.join("fish__pattern_kob.png")).unwrap();
+
+        let (shapes, sources) = load_with_sources(&raw, 4, true, 8).unwrap();
+        assert_eq!(sources, [raw.join("fish__pattern_kob.png")]);
+        assert_eq!(shapes[0].pixels[..8], [0, 200, 0, 255, 200, 0, 0, 255]);
+        // Tinted brushes use the capture as it is.
+        let (_, sources) = load_with_sources(&raw, 4, false, 8).unwrap();
+        assert_eq!(sources.len(), 2);
     }
 
     #[test]

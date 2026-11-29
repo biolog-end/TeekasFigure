@@ -1,5 +1,6 @@
 // Input/output: media loading, shape preprocessing, output saving, video processing
 
+pub mod brush_report;
 pub mod frame_set;
 pub mod import;
 pub mod library;

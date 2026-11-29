@@ -1121,8 +1121,8 @@ impl SettingsScreen {
                 slider_f32(ui,self.settings.perceptual_scoring,&mut self.settings.luma_weight,1.0..=12.0,
                     lang.t("Luma weight (chroma: 1 + 1)", "Вес яркости (цвет: 1 + 1)"));
                 ui.small(lang.t(
-                    "Applies to ALL image / video modes. Default: 6:1:1. Off uses RGB. This is a tunable preference, not a complete human-vision model.",
-                    "Для ВСЕХ режимов фото / видео. По умолчанию 6:1:1. Без галочки — RGB. Это настраиваемый приоритет, а не полная модель зрения.",
+                    "Applies to ALL image / video modes. Default: 1:1:1. Off uses RGB. This is a tunable preference, not a complete human-vision model.",
+                    "Для ВСЕХ режимов фото / видео. По умолчанию 1:1:1. Без галочки — RGB. Это настраиваемый приоритет, а не полная модель зрения.",
                 ));
                 slider_u32(
                     ui,
@@ -1212,6 +1212,32 @@ impl SettingsScreen {
                         "Оригинальные цвета фигур (raw_shapes/)",
                     ),
                 );
+                let max_brushes = crate::algorithm::grid_search::MAX_BRUSHES;
+                let tinted_brushes = self.shape_photos.iter().filter(|p| p.prepared.is_some()).count();
+                toggle(
+                    ui,
+                    !self.settings.use_original_colors && tinted_brushes <= max_brushes,
+                    &mut self.settings.grid_search,
+                    &format!(
+                        "{} {max_brushes} {}",
+                        lang.t("Fast grid search (up to", "Быстрый поиск сеткой (до"),
+                        lang.t("tinted brushes)", "тонированных кистей)"),
+                    ),
+                );
+                ui.label(egui::RichText::new(lang.t(
+                    "Several times faster than the evolution and slightly coarser. Ignores diversity mode and non-uniform scale.",
+                    "В разы быстрее эволюции и немного грубее. Не учитывает режим разнообразия и неравномерный масштаб.",
+                )).weak());
+                toggle(
+                    ui,
+                    true,
+                    &mut self.settings.importance_map,
+                    lang.t("Importance map", "Карта важности"),
+                );
+                ui.label(egui::RichText::new(lang.t(
+                    "More shapes on the main object and its focal points (faces, eyes); the background gets coarser.",
+                    "Больше фигур на главном объекте и его ключевых точках (лица, глаза); фон грубее.",
+                )).weak());
                 toggle(
                     ui,
                     true,
@@ -1257,6 +1283,33 @@ impl SettingsScreen {
                         "Эволюция яркости (реальный цвет)",
                     ),
                 );
+                slider_f32(
+                    ui,
+                    real_color,
+                    &mut self.settings.max_dyed_share,
+                    0.0..=1.0,
+                    lang.t("Recolored mobs, share", "Доля перекрашенных мобов"),
+                );
+                ui.label(egui::RichText::new(lang.t(
+                    "Dyed sheep and shulkers and tinted tropical fish, as a share of the mob limit; 1 = no limit. Llama carpets and natural looks (horse coats, cat breeds) do not count. Only for mob sets exported with color variants.",
+                    "Овцы и шалкеры в краске и окрашенные тропические рыбы, доля от предела мобов; 1 = без предела. Ковры лам и природные окрасы (масти лошадей, породы кошек) не считаются. Только для наборов мобов, выгруженных с цветами.",
+                )).weak());
+                toggle(
+                    ui,
+                    real_color,
+                    &mut self.settings.llama_carpet_colors,
+                    lang.t("Llama carpet colors", "Цвета ковров лам"),
+                );
+                toggle(
+                    ui,
+                    real_color,
+                    &mut self.settings.shulker_colors,
+                    lang.t("Shulker colors", "Цвета шалкеров"),
+                );
+                ui.label(egui::RichText::new(lang.t(
+                    "Java Edition gives colored shulkers only through commands.",
+                    "В Java-версии цветных шалкеров можно получить только командами.",
+                )).weak());
             });
 
         egui::CollapsingHeader::new(lang.t("Evolution algorithm", "Алгоритм эволюции"))
@@ -1485,6 +1538,29 @@ impl SettingsScreen {
                     "Перекрашивать под новый кадр",
                 ),
             );
+            toggle(
+                ui,
+                is_video,
+                &mut self.settings.fewer_replacements,
+                lang.t("Fewer replacements", "Меньше замен"),
+            );
+            ui.label(egui::RichText::new(lang.t(
+                "Replaces a shape only when it makes its part of the frame worse, not when it merely stopped helping. Fewer mob swaps in Minecraft, slightly lower quality.",
+                "Заменяет фигуру, только если она портит свой участок кадра, а не когда она просто перестала помогать. Меньше смен мобов в Minecraft, качество немного ниже.",
+            )).weak());
+            toggle(
+                ui,
+                is_video,
+                &mut self.settings.efficient_figure_usage,
+                lang.t(
+                    "Efficient figure usage (slower)",
+                    "Эффективное использование фигур (медленнее)",
+                ),
+            );
+            ui.label(egui::RichText::new(lang.t(
+                "After each completed keyframe, removes fully covered shapes, evolves replacements for the freed slots, and checks again. Applies to every sprite set and scene export.",
+                "После завершения каждого ключевого кадра удаляет полностью перекрытые фигуры, эволюционирует замены на освободившиеся места и проверяет снова. Работает с любыми наборами и экспортом сцены.",
+            )).weak());
         });
     }
 

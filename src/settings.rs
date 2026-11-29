@@ -31,7 +31,7 @@ vram_budget_mb = 2048
 # Compare BT.709 luma/chroma instead of RGB in ALL generation modes.
 # The luma weight is a tunable artistic preference, not a physiological constant.
 perceptual_scoring = false
-luma_weight = 6.0
+luma_weight = 1.0
 
 # Minimum scale factor at max_shapes (0.01–1.0)
 scale_min = 0.02
@@ -83,6 +83,15 @@ export_scene = false
 # PNG shapes (ideally with transparency) into a raw_shapes/ folder next to the executable.
 use_original_colors = false
 
+# Place new shapes by an exhaustive grid search instead of the evolution (true/false).
+# Only with up to 4 tinted brushes: several times faster, slightly coarser.
+# Ignores diversity mode and non-uniform scale.
+grid_search = false
+
+# Spend more shapes where a viewer looks: the main object and its focal points
+# (faces, eyes). Needs the models/ folder next to the executable.
+importance_map = false
+
 # Allow NON-UNIFORM (per-axis) scaling of shapes (true/false). Default false.
 # When false (default), a shape's width and height scale together (uniform zoom).
 # When true, a shape can scale independently along its X and Y axes, so it can stretch
@@ -115,6 +124,30 @@ evolve_brightness = false
 # frame's colors as they adapt. (Reborn shapes filling gaps always
 # take a fresh color regardless, since they have no previous color.)
 video_recolor = false
+
+# Replace a shape only when it makes its region worse (true), not also when it lost
+# most of the improvement it was placed for (false). Default false. Fewer mob
+# replacements in Minecraft exports at some cost in quality.
+fewer_replacements = false
+
+# Largest share of max_shapes that may be recolored mobs (dyed sheep and shulkers,
+# tinted tropical fish), 0.0–1.0; 1.0 = no limit. Past it, such mobs are placed in
+# their plain colors. Llama carpets and natural looks (horse coats, cat breeds) do
+# not count. Only matters for shape sets with color variants.
+max_dyed_share = 0.4
+
+# Let llamas wear carpets in any color. Default true.
+llama_carpet_colors = true
+
+# Let shulkers take any color. Java Edition gives colored shulkers only through
+# commands. Default true.
+shulker_colors = true
+
+# After each completed keyframe (video) or image, drop shapes whose visible pixel
+# footprint is zero (fully covered by later shapes) and evolve replacements into
+# the freed slots. Important for Minecraft exports — a hidden mob still eats the
+# playback budget without contributing anything. Default false. Slower.
+efficient_figure_usage = false
 
 # Preserve the original audio track of the source video in the rendered MP4
 # (true/false). Default true. If the source has no audio this is a no-op.
@@ -226,6 +259,11 @@ pub struct Settings {
     /// Use the shapes' original RGB colors (true) instead of tinting grayscale brushes (false).
     /// When true, shapes are loaded from `raw_shapes/` keeping their colors and are never recolored.
     pub use_original_colors: bool,
+    /// Place new shapes by grid search instead of the evolution, with at most
+    /// `grid_search::MAX_BRUSHES` tinted brushes.
+    pub grid_search: bool,
+    /// Weight the error by an importance map of the object and its focal points.
+    pub importance_map: bool,
     /// Allow non-uniform (per-axis) scaling so shapes can stretch/squash along a single axis (true)
     /// or only scale uniformly (false).
     pub evolve_non_uniform_scale: bool,
@@ -238,6 +276,19 @@ pub struct Settings {
     /// Whether existing shapes re-color to the new frame during video adaptation (true)
     /// or keep their original color and only adapt geometry (false). Default false.
     pub video_recolor: bool,
+    /// Replace a shape only when it makes its region worse, not when it is merely worn out.
+    pub fewer_replacements: bool,
+    /// Largest share of `max_shapes` that may be recolored mobs; 1.0 = no limit.
+    pub max_dyed_share: f32,
+    /// Llamas may wear carpets in any color.
+    pub llama_carpet_colors: bool,
+    /// Shulkers may take any color.
+    pub shulker_colors: bool,
+    /// After each completed keyframe, remove shapes whose final visible footprint
+    /// is zero (hidden entirely behind later shapes), evolve replacements for the
+    /// freed slots, and repeat the scan. Important for Minecraft exports where a
+    /// hidden mob still eats the playback budget without contributing anything.
+    pub efficient_figure_usage: bool,
     /// Preserve the source video's audio track in the rendered MP4 (true) if present.
     pub preserve_audio: bool,
     /// Save an animated GIF of the creation process (image mode only).
@@ -277,11 +328,11 @@ impl Default for Settings {
             shape_set: None,
             batch_size: 1000,
             max_shapes: 4000,
-            mutations_per_frame: 10,
+            mutations_per_frame: 1,
             max_texture_size: 512,
             vram_budget_mb: 2048,
             perceptual_scoring: false,
-            luma_weight: 6.0,
+            luma_weight: 1.0,
             palette_adaptation: crate::io::palette_adaptation::Options::default(),
             scale_min: 0.02,
             scale_max: 8.0,
@@ -295,11 +346,18 @@ impl Default for Settings {
             evolve_rotation: true,
             export_scene: false,
             use_original_colors: false,
+            grid_search: false,
+            importance_map: false,
             evolve_non_uniform_scale: false,
             evolve_hue: false,
             evolve_saturation: false,
             evolve_brightness: false,
             video_recolor: false,
+            fewer_replacements: false,
+            max_dyed_share: 0.4,
+            llama_carpet_colors: true,
+            shulker_colors: true,
+            efficient_figure_usage: false,
             preserve_audio: true,
             save_progress_gif: false,
             gif_fps: 20,
@@ -417,6 +475,7 @@ impl Settings {
         self.validate_f32("scale_max", self.scale_max, f32::MIN_POSITIVE, f32::MAX)?;
         self.validate_f32("survival_rate", self.survival_rate, f32::MIN_POSITIVE, 1.0)?;
         self.validate_f32("luma_weight", self.luma_weight, f32::MIN_POSITIVE, f32::MAX)?;
+        self.validate_f32("max_dyed_share", self.max_dyed_share, 0.0, 1.0)?;
         self.validate_f32(
             "displacement_weight",
             self.displacement_weight,
@@ -465,17 +524,6 @@ impl Settings {
 
     fn validate_f32(&self, name: &str, value: f32, min: f32, max: f32) -> Result<(), AppError> {
         if value < min || value > max || value.is_nan() {
-            return Err(AppError::SettingsValidation {
-                name: name.to_string(),
-                value: value.to_string(),
-                range: format!("{min}–{max}"),
-            });
-        }
-        Ok(())
-    }
-
-    fn validate_u8(&self, name: &str, value: u8, min: u8, max: u8) -> Result<(), AppError> {
-        if value < min || value > max {
             return Err(AppError::SettingsValidation {
                 name: name.to_string(),
                 value: value.to_string(),
@@ -575,7 +623,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.batch_size, 1000);
         assert_eq!(settings.max_shapes, 4000);
-        assert_eq!(settings.mutations_per_frame, 10);
+        assert_eq!(settings.mutations_per_frame, 1);
         assert_eq!(settings.max_texture_size, 512);
         assert_eq!(settings.vram_budget_mb, 2048);
         assert!((settings.scale_min - 0.02).abs() < f32::EPSILON);
@@ -664,7 +712,7 @@ mod tests {
         assert_eq!(settings.batch_size, 2048);
         // All other fields should be defaults
         assert_eq!(settings.max_shapes, 4000);
-        assert_eq!(settings.mutations_per_frame, 10);
+        assert_eq!(settings.mutations_per_frame, 1);
     }
 
     #[test]

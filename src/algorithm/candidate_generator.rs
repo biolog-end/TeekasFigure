@@ -1,10 +1,22 @@
-// Candidate generation with adaptive scale and color heuristic sampling
+// Candidate generation: error-guided positions, log-uniform scale, color heuristic sampling
 
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
 
 use crate::settings::Settings;
+use super::brush_variants::{BrushVariants, Target};
 use crate::types::CandidateParams;
+
+/// Side of one error-map cell in pixels.
+const ERROR_CELL: u32 = 4;
+
+/// Share of random candidates placed by the error map; the rest stay uniform
+/// so regions the map underrates are still explored.
+const GUIDED_SHARE: f32 = 0.85;
+
+/// Share of children that try a similar brush at a full mutation step.
+const SWAP_SHARE: f32 = 0.15;
 
 /// Generates batches of randomized candidate shape placements.
 ///
@@ -18,6 +30,21 @@ pub struct CandidateGenerator {
     target_width: u32,
     target_height: u32,
     black_target: bool,
+    /// Running sum of per-cell canvas-vs-target error, row-major over
+    /// `ERROR_CELL`-sized cells. Empty until `set_canvas` is called.
+    error_cdf: Vec<f32>,
+    /// When set, a candidate picks a mob uniformly, then the colors that fit
+    /// the target under it.
+    variants: Option<std::sync::Arc<BrushVariants>>,
+    /// Recolored shapes that may still be placed.
+    dyed_room: u32,
+    /// When set, brushes are picked by how well their color fits the target
+    /// under the candidate rather than uniformly.
+    color_prior: Option<(std::sync::Arc<super::color_prior::ColorPrior>, super::color_prior::TargetMeans)>,
+    /// Similar brushes per brush that a child may swap to.
+    similar: Option<std::sync::Arc<Vec<Vec<u32>>>>,
+    /// Per target pixel, how much its error counts.
+    importance: Option<std::sync::Arc<Vec<f32>>>,
 }
 
 impl CandidateGenerator {
@@ -32,12 +59,107 @@ impl CandidateGenerator {
             .chunks_exact(4)
             .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0);
         Self {
+            error_cdf: Vec::new(),
             black_target,
             rng: SmallRng::from_entropy(),
             settings,
             target_pixels,
             target_width: target_size.0,
             target_height: target_size.1,
+            variants: None,
+            dyed_room: u32::MAX,
+            color_prior: None,
+            similar: None,
+            importance: None,
+        }
+    }
+
+    pub fn set_color_prior(&mut self, prior: Option<std::sync::Arc<super::color_prior::ColorPrior>>) {
+        self.color_prior = prior.map(|prior| {
+            let size = (self.target_width, self.target_height);
+            (prior, super::color_prior::TargetMeans::new(&self.target_pixels, size))
+        });
+    }
+
+    /// Aim candidates at the error that counts, the way the GPU weighs it.
+    pub fn set_importance(&mut self, importance: Option<std::sync::Arc<Vec<f32>>>) {
+        self.importance = importance;
+    }
+
+    pub fn set_similar(&mut self, similar: Option<std::sync::Arc<Vec<Vec<u32>>>>) {
+        self.similar = similar;
+    }
+
+    /// A similar brush for a child, for `SWAP_SHARE` of children at a full
+    /// mutation `step`.
+    pub fn similar_shape(&self, shape_index: u32, step: f32, rng: &mut impl Rng) -> Option<u32> {
+        let similar = self.similar.as_ref()?.get(shape_index as usize)?;
+        if similar.is_empty() || rng.gen::<f32>() >= SWAP_SHARE * step {
+            return None;
+        }
+        Some(similar[rng.gen_range(0..similar.len())])
+    }
+
+    pub fn set_variants(&mut self, variants: Option<std::sync::Arc<BrushVariants>>) {
+        self.variants = variants;
+    }
+
+    /// Lets the next search recolor mobs only while fewer than
+    /// `max_dyed_share` of `max_shapes` of the `placed` shapes are recolored.
+    pub fn limit_dyed<'a>(&mut self, placed: impl IntoIterator<Item = &'a CandidateParams>) {
+        self.dyed_room = if self.settings.max_dyed_share >= 1.0 {
+            u32::MAX
+        } else {
+            let limit = (self.settings.max_dyed_share * self.settings.max_shapes as f32).round() as u32;
+            let dyed = placed.into_iter().filter(|p| self.is_dyed(p)).count() as u32;
+            limit.saturating_sub(dyed)
+        };
+    }
+
+    /// Drops the recolored shapes that do not fit the room `limit_dyed` left,
+    /// keeping the order of the rest.
+    pub fn keep_dyed_within_limit(&self, shapes: &mut Vec<(CandidateParams, f32)>) {
+        let mut room = self.dyed_room;
+        shapes.retain(|(shape, _)| {
+            let fits = !self.is_dyed(shape) || room > 0;
+            if fits && self.is_dyed(shape) {
+                room -= 1;
+            }
+            fits
+        });
+    }
+
+    pub fn is_dyed(&self, shape: &CandidateParams) -> bool {
+        self.variants.as_ref().is_some_and(|v| v.is_dyed(shape))
+    }
+
+    fn pick_shape(&mut self, num_shapes: u32) -> u32 {
+        match &self.variants {
+            Some(variants) => {
+                let group = self.rng.gen_range(0..variants.group_count());
+                variants.random_member(group, &mut self.rng)
+            }
+            None => self.rng.gen_range(0..num_shapes),
+        }
+    }
+
+    /// The shape in the colors of its mob that fit the target under it best.
+    pub fn recolor(&self, shape: CandidateParams) -> CandidateParams {
+        let Some(variants) = &self.variants else {
+            return shape;
+        };
+        let target = Target {
+            pixels: &self.target_pixels,
+            size: (self.target_width, self.target_height),
+            shape_resolution: self.settings.shape_resolution,
+        };
+        variants.recolor(shape, self.dyed_room > 0, &target)
+    }
+
+    /// `recolor` for each candidate, spread over all cores.
+    pub fn recolor_all<'a>(&self, candidates: impl IntoParallelIterator<Item = &'a mut CandidateParams>) {
+        if self.variants.is_some() {
+            candidates.into_par_iter().for_each(|c| *c = self.recolor(*c));
         }
     }
 
@@ -49,56 +171,104 @@ impl CandidateGenerator {
             && self.settings.min_improvement <= 0.0
     }
 
-    /// Get a mutable reference to the internal RNG.
-    ///
-    /// Used by `VideoEvolution` to generate small random perturbations for shape mutations.
-    pub fn rng_mut(&mut self) -> &mut SmallRng {
-        &mut self.rng
+    /// Rebuild the error map from the current canvas (RGBA8, target-sized), so
+    /// random candidates can be aimed at the places that still differ.
+    pub fn set_canvas(&mut self, canvas: &[u8]) {
+        let cells_x = self.target_width.div_ceil(ERROR_CELL) as usize;
+        let cells_y = self.target_height.div_ceil(ERROR_CELL) as usize;
+        let mut cells = vec![0.0f32; cells_x * cells_y];
+        for y in 0..self.target_height as usize {
+            let row = y * self.target_width as usize * 4;
+            let cell_row = (y / ERROR_CELL as usize) * cells_x;
+            for x in 0..self.target_width as usize {
+                let i = row + x * 4;
+                let mut error = 0.0f32;
+                for channel in 0..3 {
+                    let d = f32::from(canvas[i + channel]) - f32::from(self.target_pixels[i + channel]);
+                    error += d * d;
+                }
+                if let Some(importance) = &self.importance {
+                    error *= importance[i / 4];
+                }
+                cells[cell_row + x / ERROR_CELL as usize] += error;
+            }
+        }
+        let mut sum = 0.0f32;
+        for cell in &mut cells {
+            sum += *cell;
+            *cell = sum;
+        }
+        self.error_cdf = cells;
+    }
+
+    /// Random position, weighted by the error map when one is set.
+    fn sample_position(&mut self, canvas_width: u32, canvas_height: u32) -> (f32, f32) {
+        let total = self.error_cdf.last().copied().unwrap_or(0.0);
+        if total > 0.0 && self.rng.gen::<f32>() < GUIDED_SHARE {
+            let pick = self.rng.gen::<f32>() * total;
+            let cell = self.error_cdf.partition_point(|&v| v < pick).min(self.error_cdf.len() - 1);
+            let cells_x = canvas_width.div_ceil(ERROR_CELL) as usize;
+            let x = (cell % cells_x) as f32 * ERROR_CELL as f32 + self.rng.gen::<f32>() * ERROR_CELL as f32;
+            let y = (cell / cells_x) as f32 * ERROR_CELL as f32 + self.rng.gen::<f32>() * ERROR_CELL as f32;
+            return (
+                x.min((canvas_width - 1) as f32).floor(),
+                y.min((canvas_height - 1) as f32).floor(),
+            );
+        }
+        (
+            self.rng.gen_range(0..canvas_width) as f32,
+            self.rng.gen_range(0..canvas_height) as f32,
+        )
+    }
+
+    /// RGBA8 pixels of the target frame.
+    pub fn target_pixels(&self) -> &[u8] {
+        &self.target_pixels
     }
 
     /// Generate a batch of candidate shape placements.
     ///
     /// Produces exactly `batch_size` candidates with randomized parameters:
     /// - shape_index: uniform [0, num_shapes - 1]
-    /// - x: uniform [0, canvas_width - 1]
-    /// - y: uniform [0, canvas_height - 1]
+    /// - x, y: mostly where the canvas differs from the target (see `set_canvas`)
     /// - rotation: uniform [0, 2π)
-    /// - scale: uniform [scale_min, adaptive_max]
+    /// - scale: log-uniform [scale_min, scale_max]
     /// - color: sampled from target 3×3 neighborhood + random deviation
     /// - alpha: uniform [0.1, 1.0]
     ///
     /// # Arguments
     /// * `batch_size` - Number of candidates to generate
-    /// * `placed_shapes` - Current number of shapes already placed on canvas
     /// * `canvas_size` - (width, height) of the canvas
     /// * `num_shapes` - Number of available shape textures
     pub fn generate_batch(
         &mut self,
         batch_size: u32,
-        placed_shapes: u32,
         canvas_size: (u32, u32),
         num_shapes: u32,
     ) -> Vec<CandidateParams> {
         let (canvas_width, canvas_height) = canvas_size;
-        let adaptive_max = self.compute_adaptive_scale(placed_shapes);
 
         let mut candidates = Vec::with_capacity(batch_size as usize);
 
         for _ in 0..batch_size {
-            let shape_index = self.rng.gen_range(0..num_shapes);
-            let x = self.rng.gen_range(0..canvas_width) as f32;
-            let y = self.rng.gen_range(0..canvas_height) as f32;
+            let mut shape_index = self.pick_shape(num_shapes);
+            let (x, y) = self.sample_position(canvas_width, canvas_height);
+            let (r, g, b) = self.sample_color_at(x as u32, y as u32);
             let rotation = if self.settings.evolve_rotation {
                 self.rng.gen_range(0.0..std::f32::consts::TAU)
             } else {
                 0.0
             };
-            let scale = self.rng.gen_range(self.settings.scale_min..=adaptive_max);
+            let scale = self.sample_scale();
+            if let Some((prior, means)) = &self.color_prior {
+                let size = scale * self.settings.shape_resolution as f32;
+                shape_index = prior.pick(means.mean(x, y, prior.half_window(size)), &mut self.rng);
+            }
             // Per-axis (Y) scale. With non-uniform scaling enabled it is sampled
             // independently so shapes can start stretched/squashed; otherwise it
             // mirrors `scale` for classic uniform sizing.
             let scale_y = if self.settings.evolve_non_uniform_scale {
-                self.rng.gen_range(self.settings.scale_min..=adaptive_max)
+                self.sample_scale()
             } else {
                 scale
             };
@@ -107,8 +277,6 @@ impl CandidateGenerator {
             } else {
                 1.0
             };
-
-            let (r, g, b) = self.sample_color_at(x as u32, y as u32);
 
             let (hue_shift, saturation_scale, brightness_scale) =
                 if self.settings.use_original_colors {
@@ -132,7 +300,7 @@ impl CandidateGenerator {
                     (0.0, 1.0, 1.0)
                 };
 
-            candidates.push(CandidateParams {
+            let candidate = CandidateParams {
                 shape_index,
                 x,
                 y,
@@ -151,25 +319,22 @@ impl CandidateGenerator {
                 hue_shift,
                 saturation_scale,
                 brightness_scale,
-                _padding: [0.0; 2],
-            });
+                cover_layer: 0.0,
+                pattern_color: 0,
+            };
+            candidates.push(candidate);
         }
+        self.recolor_all(&mut candidates);
 
         candidates
     }
 
-    /// Compute the adaptive maximum scale based on progress.
-    ///
-    /// adaptive_max = scale_max - (scale_max - scale_min) × (placed_shapes / max_shapes)
-    ///
-    /// This linearly decreases from scale_max (at 0 placed shapes) to scale_min
-    /// (at max_shapes placed shapes).
-    fn compute_adaptive_scale(&self, placed_shapes: u32) -> f32 {
-        let progress = placed_shapes as f32 / self.settings.max_shapes as f32;
-        let progress = progress.min(1.0); // clamp to avoid going below scale_min
-        (self.settings.scale_min
-            + (self.settings.scale_max - self.settings.scale_min) * (1.0 - progress))
-            .max(self.settings.scale_min)
+    /// Starting scale of one random candidate. Log-uniform, so every size
+    /// class from specks to background fills gets a similar share of tries.
+    fn sample_scale(&mut self) -> f32 {
+        let min = self.settings.scale_min;
+        let max = self.settings.scale_max.max(min);
+        min * (max / min).powf(self.rng.gen::<f32>())
     }
 
     /// Sample color from the target image at (x, y) using a 3×3 neighborhood average.
@@ -232,12 +397,48 @@ mod tests {
     }
 
     #[test]
+    fn recolored_shapes_stay_within_their_share_of_max_shapes() {
+        let settings = Settings {
+            use_original_colors: true,
+            max_shapes: 10,
+            max_dyed_share: 0.2,
+            ..default_settings()
+        };
+        let layer = |rgb: [u8; 3]| crate::types::ShapeLayer {
+            pixels: [rgb[0], rgb[1], rgb[2], 255].repeat(16 * 16),
+        };
+        let names = ["sheep.png".into(), "sheep__dye_red.png".into()];
+        let variants = BrushVariants::load(&names, &[layer([230, 230, 230]), layer([132, 34, 28])], &settings);
+        let mut generator = CandidateGenerator::new(settings, solid_target(150, 30, 30, 32, 32), (32, 32));
+        generator.set_variants(variants);
+        let base = generator.generate_batch(1, (32, 32), 2)[0];
+        let sheep = |shape_index| CandidateParams {
+            shape_index,
+            x: 16.0,
+            y: 16.0,
+            scale: 0.1,
+            scale_y: 0.1,
+            ..base
+        };
+        let (plain, red) = (sheep(0), sheep(1));
+
+        generator.limit_dyed([&red]);
+        assert_eq!(generator.recolor(plain).shape_index, 1);
+        let mut found = vec![(red, -3.0), (plain, -2.0), (red, -1.0)];
+        generator.keep_dyed_within_limit(&mut found);
+        assert_eq!(found.iter().map(|(s, _)| s.shape_index).collect::<Vec<_>>(), [1, 0]);
+
+        generator.limit_dyed([&red, &red, &plain]);
+        assert_eq!(generator.recolor(red).shape_index, 0);
+    }
+
+    #[test]
     fn test_generate_batch_produces_exact_count() {
         let settings = default_settings();
         let target = solid_target(128, 64, 200, 64, 64);
         let mut gen = CandidateGenerator::new(settings, target, (64, 64));
 
-        let batch = gen.generate_batch(100, 0, (64, 64), 4);
+        let batch = gen.generate_batch(100, (64, 64), 4);
         assert_eq!(batch.len(), 100);
     }
 
@@ -250,7 +451,7 @@ mod tests {
         let mut generator =
             CandidateGenerator::new(settings, solid_target(128, 64, 200, 64, 64), (64, 64));
         assert!(generator
-            .generate_batch(300, 0, (64, 64), 4)
+            .generate_batch(300, (64, 64), 4)
             .iter()
             .all(|p| p.rotation == 0.0));
     }
@@ -261,7 +462,7 @@ mod tests {
         let target = solid_target(100, 150, 200, 128, 128);
         let mut gen = CandidateGenerator::new(settings.clone(), target, (128, 128));
 
-        let batch = gen.generate_batch(500, 0, (128, 128), 8);
+        let batch = gen.generate_batch(500, (128, 128), 8);
 
         for candidate in &batch {
             assert!(candidate.shape_index < 8, "shape_index out of bounds");
@@ -309,45 +510,6 @@ mod tests {
     }
 
     #[test]
-    fn test_adaptive_scale_at_zero_placed() {
-        let settings = default_settings();
-        let target = solid_target(0, 0, 0, 4, 4);
-        let gen = CandidateGenerator::new(settings.clone(), target, (4, 4));
-
-        let adaptive_max = gen.compute_adaptive_scale(0);
-        assert!(
-            (adaptive_max - settings.scale_max).abs() < f32::EPSILON,
-            "At 0 placed shapes, adaptive_max should equal scale_max"
-        );
-    }
-
-    #[test]
-    fn test_adaptive_scale_at_max_placed() {
-        let settings = default_settings();
-        let target = solid_target(0, 0, 0, 4, 4);
-        let gen = CandidateGenerator::new(settings.clone(), target, (4, 4));
-
-        let adaptive_max = gen.compute_adaptive_scale(settings.max_shapes);
-        assert!(
-            (adaptive_max - settings.scale_min).abs() < f32::EPSILON,
-            "At max_shapes placed, adaptive_max should equal scale_min"
-        );
-    }
-
-    #[test]
-    fn test_adaptive_scale_midpoint() {
-        let settings = default_settings();
-        let target = solid_target(0, 0, 0, 4, 4);
-        let gen = CandidateGenerator::new(settings.clone(), target, (4, 4));
-
-        let midpoint = settings.max_shapes / 2;
-        let adaptive_max = gen.compute_adaptive_scale(midpoint);
-        let expected = (settings.scale_max + settings.scale_min) / 2.0;
-        assert!((adaptive_max - expected).abs() < 0.01,
-            "At midpoint, adaptive_max should be approximately the average of scale_min and scale_max");
-    }
-
-    #[test]
     fn test_color_sampling_solid_target() {
         let settings = default_settings();
         let target = solid_target(100, 150, 200, 16, 16);
@@ -380,7 +542,7 @@ mod tests {
         let target = solid_target(0, 0, 0, 4, 4);
         let mut gen = CandidateGenerator::new(settings, target, (4, 4));
 
-        let batch = gen.generate_batch(0, 0, (4, 4), 4);
+        let batch = gen.generate_batch(0, (4, 4), 4);
         assert!(batch.is_empty());
     }
 
@@ -390,9 +552,9 @@ mod tests {
         let target = solid_target(128, 128, 128, 32, 32);
         let mut gen = CandidateGenerator::new(settings, target, (32, 32));
 
-        let batch = gen.generate_batch(10, 0, (32, 32), 2);
+        let batch = gen.generate_batch(10, (32, 32), 2);
         for candidate in &batch {
-            assert_eq!(candidate._padding, [0.0; 2]);
+            assert_eq!((candidate.cover_layer, candidate.pattern_color), (0.0, 0));
         }
     }
 
@@ -402,7 +564,7 @@ mod tests {
         let target = solid_target(128, 128, 128, 32, 32);
         let mut gen = CandidateGenerator::new(settings, target, (32, 32));
 
-        let batch = gen.generate_batch(50, 0, (32, 32), 2);
+        let batch = gen.generate_batch(50, (32, 32), 2);
         for candidate in &batch {
             assert_eq!(
                 candidate.scale, candidate.scale_y,
@@ -419,7 +581,7 @@ mod tests {
         let target = solid_target(128, 128, 128, 32, 32);
         let mut gen = CandidateGenerator::new(settings.clone(), target, (32, 32));
 
-        let batch = gen.generate_batch(200, 0, (32, 32), 2);
+        let batch = gen.generate_batch(200, (32, 32), 2);
         // At least one candidate should have differing axes (probabilistically certain).
         let any_different = batch
             .iter()
@@ -444,7 +606,7 @@ mod tests {
         let target = solid_target(128, 128, 128, 32, 32);
         let mut gen = CandidateGenerator::new(settings, target, (32, 32));
 
-        let batch = gen.generate_batch(10, 0, (32, 32), 2);
+        let batch = gen.generate_batch(10, (32, 32), 2);
         for candidate in &batch {
             assert_eq!(candidate.use_original_color, 1.0);
         }
@@ -461,7 +623,7 @@ mod tests {
         let target = solid_target(128, 128, 128, 32, 32);
         let mut gen = CandidateGenerator::new(settings, target, (32, 32));
 
-        let batch = gen.generate_batch(50, 0, (32, 32), 2);
+        let batch = gen.generate_batch(50, (32, 32), 2);
         for candidate in &batch {
             assert_eq!(candidate.hue_shift, 0.0);
             assert_eq!(candidate.saturation_scale, 1.0);
@@ -480,7 +642,7 @@ mod tests {
         let target = solid_target(128, 128, 128, 32, 32);
         let mut gen = CandidateGenerator::new(settings, target, (32, 32));
 
-        let batch = gen.generate_batch(50, 0, (32, 32), 2);
+        let batch = gen.generate_batch(50, (32, 32), 2);
         for candidate in &batch {
             assert_eq!(candidate.hue_shift, 0.0);
             assert_eq!(candidate.saturation_scale, 1.0);
@@ -498,7 +660,7 @@ mod tests {
         let target = solid_target(128, 128, 128, 32, 32);
         let mut gen = CandidateGenerator::new(settings, target, (32, 32));
 
-        let batch = gen.generate_batch(200, 0, (32, 32), 2);
+        let batch = gen.generate_batch(200, (32, 32), 2);
         // Values stay within their valid ranges.
         for candidate in &batch {
             assert!(

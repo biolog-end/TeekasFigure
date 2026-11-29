@@ -17,8 +17,11 @@ struct CandidateParams {
     hue_shift: f32,
     saturation_scale: f32,
     brightness_scale: f32,
-    _pad0: f32,
-    _pad1: f32,
+    // 1-based layer of the shape being scored; pixels covered by a higher
+    // layer then count as zero. 0 scores every pixel.
+    cover_layer: f32,
+    // Two-tone brushes: pattern layer color, 0xRRGGBB.
+    pattern_color: u32,
 }
 
 struct EvalUniforms {
@@ -28,7 +31,7 @@ struct EvalUniforms {
     shape_resolution: u32,
     displacement_weight: f32,
     luma_weight: f32,
-    _pad0: u32,
+    solve_alpha: u32,
     _pad1: u32,
 }
 
@@ -55,6 +58,21 @@ fn color_error(diff: vec3<f32>) -> f32 {
 @group(0) @binding(3) var<storage, read> candidates: array<CandidateParams>;
 @group(0) @binding(4) var<storage, read_write> fitness: array<f32>;
 @group(0) @binding(5) var<uniform> uniforms: EvalUniforms;
+// Per pixel: 1-based layer of the topmost shape covering it, 0 = none.
+@group(0) @binding(6) var<storage, read> cover: array<u32>;
+// eval_solve output: the color and opacity each candidate was scored with.
+@group(0) @binding(7) var<storage, read_write> solved: array<vec4<f32>>;
+// Per pixel: how much its error counts (1 = plain error).
+@group(0) @binding(8) var<storage, read> importance: array<f32>;
+
+fn importance_at(px: i32, py: i32) -> f32 {
+    return importance[u32(py) * uniforms.canvas_width + u32(px)];
+}
+
+fn hidden_above(layer: f32, px: i32, py: i32) -> bool {
+    return layer > 0.0
+        && f32(cover[u32(py) * uniforms.canvas_width + u32(px)]) > layer;
+}
 
 var<workgroup> partial_sums: array<f32, 256>;
 
@@ -170,17 +188,8 @@ fn eval_mse(
         let u = (shape_local_x / shape_size_x) + 0.5;
         let v = (shape_local_y / shape_size_y) + 0.5;
 
-        // Load canvas and target pixels (always needed for MSE in bounding box)
-        let canvas_pixel = textureLoad(canvas, vec2<i32>(px, py), 0);
-        let target_pixel = textureLoad(target_tex, vec2<i32>(px, py), 0);
-
-        // Compute current error (canvas vs target, without the shape)
-        let current_diff = canvas_pixel.rgb - target_pixel.rgb;
-        let current_error = color_error(current_diff);
-
-        // Determine composited color (canvas + shape)
-        var composited: vec3<f32>;
-
+        // A pixel the sprite does not touch keeps its canvas colour, so its
+        // error delta is exactly zero: skip it before any canvas/target load.
         if u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 {
             // Sample shape texture at integer coordinates
             let tex_x = i32(u * shape_res);
@@ -194,30 +203,35 @@ fn eval_mse(
             // Shape is grayscale+alpha (classic) or full color (original mode).
             let shape_alpha = shape_texel.a * candidate.alpha;
 
-            // Color: keep the shape's ORIGINAL texture color, or tint the
-            // candidate color by the grayscale luminance (classic mode).
-            var shape_color: vec3<f32>;
-            if candidate.use_original_color > 0.5 {
-                shape_color = evolve_original_color(shape_texel.rgb, candidate.hue_shift, candidate.saturation_scale, candidate.brightness_scale);
-            } else {
-                let luminance = shape_texel.r;
-                shape_color = vec3<f32>(candidate.r, candidate.g, candidate.b) * luminance;
+            if shape_alpha > 0.0 && !hidden_above(candidate.cover_layer, px, py) {
+                let canvas_pixel = textureLoad(canvas, vec2<i32>(px, py), 0);
+                let target_pixel = textureLoad(target_tex, vec2<i32>(px, py), 0);
+
+                // Current error (canvas vs target, without the shape)
+                let current_error = color_error(canvas_pixel.rgb - target_pixel.rgb);
+
+                // Color: keep the shape's ORIGINAL texture color, or tint the
+                // candidate color by the grayscale luminance (classic mode).
+                var shape_color: vec3<f32>;
+                if candidate.use_original_color > 1.5 {
+                    // Two-tone: red = body shade, green = pattern shade.
+                    shape_color = shape_texel.r * vec3<f32>(candidate.r, candidate.g, candidate.b)
+                        + shape_texel.g * unpack4x8unorm(candidate.pattern_color).zyx;
+                } else if candidate.use_original_color > 0.5 {
+                    shape_color = evolve_original_color(shape_texel.rgb, candidate.hue_shift, candidate.saturation_scale, candidate.brightness_scale);
+                } else {
+                    let luminance = shape_texel.r;
+                    shape_color = vec3<f32>(candidate.r, candidate.g, candidate.b) * luminance;
+                }
+
+                // Alpha-blend shape over canvas, then the error against the target.
+                let composited = shape_color * shape_alpha + canvas_pixel.rgb * (1.0 - shape_alpha);
+                let new_error = color_error(composited - target_pixel.rgb);
+
+                // Accumulate the IMPROVEMENT (negative = better)
+                thread_error += importance_at(px, py) * (new_error - current_error);
             }
-
-            // Alpha-blend shape over canvas: composited = shape_color * alpha + canvas * (1 - alpha)
-            composited = shape_color * shape_alpha + canvas_pixel.rgb * (1.0 - shape_alpha);
-        } else {
-            // Outside shape bounds: composited is just the canvas pixel
-            composited = canvas_pixel.rgb;
         }
-
-        // Compute new error (composited vs target)
-        let new_diff = composited - target_pixel.rgb;
-        let new_error = color_error(new_diff);
-
-        // Accumulate the IMPROVEMENT (negative = better)
-        // fitness = sum(new_error - old_error) — negative means improvement
-        thread_error += new_error - current_error;
 
         pixel_idx += 256;
     }
@@ -240,4 +254,225 @@ fn eval_mse(
     if thread_idx == 0u {
         fitness[candidate_idx] = partial_sums[0];
     }
+}
+
+// color_error(d) == dot(d, weighted(d)): the error is a quadratic form, which
+// is what lets eval_solve pick the best color in closed form.
+fn weighted(d: vec3<f32>) -> vec3<f32> {
+    if uniforms.luma_weight <= 0.0 {
+        return d;
+    }
+    let l = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let cb = (vec3<f32>(0.0, 0.0, 1.0) - l) / 1.8556;
+    let cr = (vec3<f32>(1.0, 0.0, 0.0) - l) / 1.5748;
+    let inverse_weight = 1.0 / (uniforms.luma_weight + 2.0);
+    return 3.0 * inverse_weight
+        * (uniforms.luma_weight * l * dot(l, d) + cb * dot(cb, d) + cr * dot(cr, d));
+}
+
+// Per thread: (Σ m²·CᵀWC, Σ m·CᵀW(C−T), Σ m²L², -), Σ m²L·C, Σ mL·(C−T).
+var<workgroup> solve_sums: array<vec4<f32>, 256>;
+var<workgroup> solve_canvas: array<vec4<f32>, 256>;
+var<workgroup> solve_residual: array<vec4<f32>, 256>;
+
+// Tinted brushes only. Blending is linear in (alpha, alpha·color):
+//   new − T = (C − T) − alpha·m·C + m·L·(alpha·color)
+// so the error is quadratic in them and its minimum has a closed form. Scores
+// each candidate with its best color (and opacity when solve_alpha is set)
+// and writes them to `solved`.
+@compute @workgroup_size(256)
+fn eval_solve(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+    let candidate_idx = wg_id.x;
+    let thread_idx = local_id.x;
+    let candidate = candidates[candidate_idx];
+
+    let shape_res = f32(uniforms.shape_resolution);
+    let shape_size = vec2<f32>(candidate.scale, candidate.scale_y) * shape_res;
+    let center = vec2<f32>(candidate.x, candidate.y);
+    let cos_r = cos(candidate.rotation);
+    let sin_r = sin(candidate.rotation);
+    let half_size = shape_size * 0.5;
+    let extent = vec2<f32>(
+        half_size.x * abs(cos_r) + half_size.y * abs(sin_r),
+        half_size.x * abs(sin_r) + half_size.y * abs(cos_r),
+    );
+    let bb_min_x = max(0, i32(floor(center.x - extent.x)));
+    let bb_min_y = max(0, i32(floor(center.y - extent.y)));
+    let bb_width = min(i32(uniforms.canvas_width), i32(ceil(center.x + extent.x))) - bb_min_x;
+    let bb_height = min(i32(uniforms.canvas_height), i32(ceil(center.y + extent.y))) - bb_min_y;
+    let total_pixels = bb_width * bb_height;
+    if total_pixels <= 0 || bb_width <= 0 {
+        if thread_idx == 0u {
+            fitness[candidate_idx] = 3.40282347e+38;
+            solved[candidate_idx] = vec4<f32>(candidate.r, candidate.g, candidate.b, candidate.alpha);
+        }
+        return;
+    }
+
+    let inv_cos = cos(-candidate.rotation);
+    let inv_sin = sin(-candidate.rotation);
+    var sums = vec4<f32>(0.0);
+    var canvas_sum = vec3<f32>(0.0);
+    var residual_sum = vec3<f32>(0.0);
+    var pixel_idx = i32(thread_idx);
+    while pixel_idx < total_pixels {
+        let px = bb_min_x + pixel_idx % bb_width;
+        let py = bb_min_y + pixel_idx / bb_width;
+        let delta_x = f32(px) + 0.5 - center.x;
+        let delta_y = f32(py) + 0.5 - center.y;
+        let u = (delta_x * inv_cos - delta_y * inv_sin) / shape_size.x + 0.5;
+        let v = (delta_x * inv_sin + delta_y * inv_cos) / shape_size.y + 0.5;
+        if u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 {
+            let texel = textureLoad(
+                shapes,
+                vec2<i32>(
+                    clamp(i32(u * shape_res), 0, i32(uniforms.shape_resolution) - 1),
+                    clamp(i32(v * shape_res), 0, i32(uniforms.shape_resolution) - 1),
+                ),
+                i32(candidate.shape_index),
+                0,
+            );
+            let m = texel.a;
+            if m > 0.0 && !hidden_above(candidate.cover_layer, px, py) {
+                let c = textureLoad(canvas, vec2<i32>(px, py), 0).rgb;
+                let residual = c - textureLoad(target_tex, vec2<i32>(px, py), 0).rgb;
+                let shade = texel.r;
+                let weighted_canvas = weighted(c);
+                // Every term of the error is scaled by the pixel's importance,
+                // so the solve minimizes the importance-weighted error.
+                let w = importance_at(px, py);
+                sums += w * vec4<f32>(
+                    m * m * dot(c, weighted_canvas),
+                    m * dot(residual, weighted_canvas),
+                    m * m * shade * shade,
+                    0.0,
+                );
+                canvas_sum += w * m * m * shade * c;
+                residual_sum += w * m * shade * residual;
+            }
+        }
+        pixel_idx += 256;
+    }
+
+    solve_sums[thread_idx] = sums;
+    solve_canvas[thread_idx] = vec4<f32>(canvas_sum, 0.0);
+    solve_residual[thread_idx] = vec4<f32>(residual_sum, 0.0);
+    workgroupBarrier();
+    var stride: u32 = 128u;
+    while stride > 0u {
+        if thread_idx < stride {
+            solve_sums[thread_idx] += solve_sums[thread_idx + stride];
+            solve_canvas[thread_idx] += solve_canvas[thread_idx + stride];
+            solve_residual[thread_idx] += solve_residual[thread_idx + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if thread_idx != 0u {
+        return;
+    }
+
+    let s_canvas = solve_sums[0].x;
+    let cross = solve_sums[0].y;
+    let s_shade = solve_sums[0].z;
+    let p = solve_canvas[0].xyz;
+    let r = solve_residual[0].xyz;
+    var paint = vec4<f32>(candidate.r, candidate.g, candidate.b, candidate.alpha);
+    var score = 0.0;
+    if s_shade > 1.0e-6 {
+        paint = solve_paint(candidate.alpha, s_canvas, cross, s_shade, p, r);
+        score = solved_score(paint.rgb, paint.a, s_canvas, cross, s_shade, weighted(p), weighted(r));
+    }
+    fitness[candidate_idx] = score;
+    solved[candidate_idx] = paint;
+}
+
+// Error change of painting `color` at `alpha`, from eval_solve's sums.
+fn solved_score(
+    color: vec3<f32>,
+    alpha: f32,
+    s_canvas: f32,
+    cross: f32,
+    s_shade: f32,
+    wp: vec3<f32>,
+    wr: vec3<f32>,
+) -> f32 {
+    let k = color * alpha;
+    return 2.0 * (dot(k, wr) - alpha * cross)
+        + alpha * alpha * s_canvas
+        - 2.0 * alpha * dot(k, wp)
+        + s_shade * dot(k, weighted(k));
+}
+
+fn inverse3(m: mat3x3<f32>) -> mat3x3<f32> {
+    let a = cross(m[1], m[2]);
+    let b = cross(m[2], m[0]);
+    let c = cross(m[0], m[1]);
+    return transpose(mat3x3<f32>(a, b, c)) * (1.0 / dot(m[0], a));
+}
+
+// Best (color, alpha) from eval_solve's sums. The error is quadratic in alpha
+// and k = alpha·color, under the linear box 0 <= k <= alpha. For a set of
+// channels pinned to a bound, the free channels of k are affine in alpha
+// (k = alpha·d + u) and alpha has a closed form; a channel that leaves [0, 1]
+// gets pinned to the bound it crossed, one whose gradient points back inside
+// is released, and the rest is solved again.
+fn solve_paint(
+    fixed_alpha: f32,
+    s_canvas: f32,
+    cross: f32,
+    s_shade: f32,
+    p: vec3<f32>,
+    r: vec3<f32>,
+) -> vec4<f32> {
+    let wp = weighted(p);
+    let wr = weighted(r);
+    let ex = vec3<f32>(1.0, 0.0, 0.0);
+    let ey = vec3<f32>(0.0, 1.0, 0.0);
+    let ez = vec3<f32>(0.0, 0.0, 1.0);
+    var pinned = vec3<bool>(false);
+    var bound = vec3<f32>(0.0);
+    var alpha = fixed_alpha;
+    var color = vec3<f32>(0.0);
+    for (var round = 0; round < 6; round++) {
+        let free = select(vec3<f32>(1.0), vec3<f32>(0.0), pinned);
+        // W on the free channels, identity on the pinned ones.
+        let inverse = inverse3(mat3x3<f32>(
+            select(free * weighted(ex), ex, pinned.x),
+            select(free * weighted(ey), ey, pinned.y),
+            select(free * weighted(ez), ez, pinned.z),
+        ));
+        let beta = select(vec3<f32>(0.0), bound, pinned);
+        let d = beta + inverse * (free * (wp - s_shade * weighted(beta))) / s_shade;
+        let u = -(inverse * (free * wr)) / s_shade;
+        if uniforms.solve_alpha != 0u {
+            // A flat canvas under a flat brush leaves opacity undetermined;
+            // full opacity then leaves the color the most room.
+            let curvature = s_canvas - 2.0 * dot(d, wp) + s_shade * dot(d, weighted(d));
+            let slope = dot(d, wr) - cross - dot(u, wp) + s_shade * dot(d, weighted(u));
+            alpha = 1.0;
+            if curvature > 1.0e-6 * (s_canvas + s_shade) {
+                alpha = -slope / curvature;
+            }
+            alpha = clamp(alpha, 0.1, 1.0);
+        }
+        color = (alpha * d + u) / alpha;
+        let outside = (color < vec3<f32>(0.0) | color > vec3<f32>(1.0)) & !pinned;
+        if any(outside) {
+            bound = select(bound, select(vec3<f32>(0.0), vec3<f32>(1.0), color > vec3<f32>(1.0)), outside);
+            pinned = pinned | outside;
+            continue;
+        }
+        let gradient = wr - alpha * wp + s_shade * weighted(alpha * color);
+        let release = pinned
+            & select(gradient < vec3<f32>(0.0), gradient > vec3<f32>(0.0), bound > vec3<f32>(0.5));
+        if !any(release) {
+            break;
+        }
+        pinned = pinned & !release;
+    }
+    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
 }

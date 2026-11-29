@@ -17,6 +17,7 @@ scene.json: schema_version=1, canvas_px, fps, complete, frame_count, brushes.
 frames.jsonl: frame_index, time_seconds, shapes. Координаты в пикселях;
 начало слева сверху; x вправо, y вниз; поворот по часовой стрелке в радианах.
 Порядок shapes снизу вверх; постоянный id сохраняется при движении.
+dyes у тропических рыб: id ванильных красителей (DyeColor) тела и узора.
 brushes/: точные текстуры, использованные приложением.
 minecraft_mapping.json: типы мобов и геометрия из импортированного набора.
 complete=false: пакет не готов для проигрывания.

@@ -6,9 +6,9 @@ import java.util.concurrent.atomic.*;
 public final class PlaybackRegressionCheck {
     private static int passed;
     private static void check(boolean value,String description){if(!value)throw new AssertionError(description);passed++;System.out.println("PASS "+description);}
-    private static SceneTimeline.Shape q(long id,int brush,double x,double y,double size,double rotation){return new SceneTimeline.Shape(id,brush,x,y,size,rotation);}
+    private static SceneTimeline.Shape q(long id,int brush,double x,double y,double size,double rotation){return new SceneTimeline.Shape(id,brush,x,y,size,rotation,-1);}
     public static void main(String[] args)throws Exception {
-        var brush=new SceneTimeline.Brush("minecraft:cat",1,180,1,0,0,0,0,"");
+        var brush=new SceneTimeline.Brush("minecraft:cat",1,180,1,0,0,0,0,"","","","");
         var brushes=new SceneTimeline.Brush[]{brush,brush};var solid=LayerPacker.Footprint.solid();
         var masks=new LayerPacker.Footprint[]{solid,solid};var token=new AtomicBoolean();
         var layout=LayerPacker.pack(List.of(q(1,0,20,50,10,0),q(2,0,80,50,10,0)),brushes,masks,100,100,token);

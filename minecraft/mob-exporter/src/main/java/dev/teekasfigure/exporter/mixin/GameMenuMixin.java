@@ -12,17 +12,26 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-@Mixin(GameMenuScreen.class)
+@Mixin({GameMenuScreen.class})
 public abstract class GameMenuMixin extends Screen {
-    protected GameMenuMixin(Text title) { super(title); }
+    protected GameMenuMixin(Text title) {
+        super(title);
+    }
 
-    @Inject(method = "initWidgets", at = @At("TAIL"))
+    @Inject(
+        method = {"initWidgets"},
+        at = {@At("TAIL")}
+    )
     private void teekasfigure$button(CallbackInfo ci) {
-        addDrawableChild(ButtonWidget.builder(UiText.text("teekasfigure.export.open"),
-            button -> client.setScreen(new ExportScreen((Screen)(Object)this)))
-            .dimensions(8, height - 28, 218, 20).build());
-        addDrawableChild(ButtonWidget.builder(UiText.text("teekasfigure.player.open"),
-            button -> client.setScreen(new PlayerScreen((Screen)(Object)this)))
-            .dimensions(8,height-52,218,20).build());
+        this.addDrawableChild(
+            ButtonWidget.builder(UiText.text("teekasfigure.export.open"), button -> this.client.setScreen(new ExportScreen(this)))
+                .dimensions(8, this.height - 28, 218, 20)
+                .build()
+        );
+        this.addDrawableChild(
+            ButtonWidget.builder(UiText.text("teekasfigure.player.open"), button -> this.client.setScreen(new PlayerScreen(this)))
+                .dimensions(8, this.height - 52, 218, 20)
+                .build()
+        );
     }
 }

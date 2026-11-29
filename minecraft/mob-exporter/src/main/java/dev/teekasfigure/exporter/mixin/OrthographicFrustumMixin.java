@@ -1,20 +1,32 @@
 package dev.teekasfigure.exporter.mixin;
+
 import dev.teekasfigure.exporter.FrustumProjection;
 import net.minecraft.client.render.Frustum;
 import org.joml.Matrix4f;
-import org.spongepowered.asm.mixin.*;
-import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.Final;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
-@Mixin(Frustum.class)
+
+@Mixin({Frustum.class})
 public abstract class OrthographicFrustumMixin {
-    @Shadow @Final private Matrix4f positionProjectionMatrix;
-    @Inject(method="coverBoxAroundSetPosition",at=@At("HEAD"),cancellable=true)
-    private void tf$fixedWidth(int boxSize,CallbackInfoReturnable<Frustum> ci) {
-        // Vanilla moves the camera backwards until an 8-block camera box fits.
-        // This cannot terminate when the orthographic clip volume is narrower
-        // than that box. Keep the actual clip volume and its original position;
-        // regular visibility tests still apply. Inspect this frustum's matrix,
-        // so a projection toggle or session stop cannot race the decision.
-        if(FrustumProjection.hasFixedWidth(positionProjectionMatrix))ci.setReturnValue((Frustum)(Object)this);
+    @Shadow
+    @Final
+    private Matrix4f field_40824;
+
+    public OrthographicFrustumMixin() {
+    }
+
+    @Inject(
+        method = {"coverBoxAroundSetPosition"},
+        at = {@At("HEAD")},
+        cancellable = true
+    )
+    private void tf$fixedWidth(int boxSize, CallbackInfoReturnable<Frustum> ci) {
+        if (FrustumProjection.hasFixedWidth(this.field_40824)) {
+            ci.setReturnValue((Frustum)(Object)this);
+        }
     }
 }

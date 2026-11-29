@@ -25,6 +25,15 @@ pub struct GpuContext {
     pub fitness_buffer: wgpu::Buffer,
     pub fitness_staging: wgpu::Buffer,
     pub uniform_buffer: wgpu::Buffer,
+    pub cover_buffer: wgpu::Buffer,
+    /// Per canvas pixel, how much its error counts; ones until uploaded.
+    pub importance_buffer: wgpu::Buffer,
+    pub solved_buffer: wgpu::Buffer,
+    solved_staging: wgpu::Buffer,
+    /// `evaluate_and_solve` scores tinted brushes with their best color
+    /// (and opacity, when it evolves) instead of the color they carry.
+    pub solve_colors: bool,
+    solve_alpha: bool,
     pub canvas_size: (u32, u32),
     pub batch_size: u32,
     pub num_shapes: u32,
@@ -80,6 +89,10 @@ impl GpuContext {
     /// Submits a compute pass that evaluates MSE for all candidates in parallel.
     /// Each candidate gets one workgroup of 256 threads.
     pub fn dispatch_mse_evaluation(&self, candidates: &[CandidateParams]) {
+        self.dispatch(candidates, false);
+    }
+
+    fn dispatch(&self, candidates: &[CandidateParams], solve: bool) {
         let num_candidates = candidates.len() as u32;
         assert!(num_candidates <= self.batch_size);
         self.active_candidates
@@ -100,7 +113,8 @@ impl GpuContext {
             shape_resolution: self.shape_resolution,
             displacement_weight: 0.0, // Set by caller if needed for video mode
             luma_weight: self.luma_weight,
-            _padding: [0; 2],
+            solve_alpha: u32::from(self.solve_alpha),
+            _padding: 0,
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -117,7 +131,11 @@ impl GpuContext {
                 label: Some("MSE Compute Pass"),
                 timestamp_writes: None,
             });
-            compute_pass.set_pipeline(&self.mse_pipeline.pipeline);
+            compute_pass.set_pipeline(if solve {
+                &self.mse_pipeline.solve_pipeline
+            } else {
+                &self.mse_pipeline.pipeline
+            });
             compute_pass.set_bind_group(0, &self.mse_bind_group, &[]);
             // Dispatch one workgroup per candidate
             compute_pass.dispatch_workgroups(num_candidates, 1, 1);
@@ -132,6 +150,15 @@ impl GpuContext {
             0,
             u64::from(num_candidates) * 4,
         );
+        if solve {
+            encoder.copy_buffer_to_buffer(
+                &self.solved_buffer,
+                0,
+                &self.solved_staging,
+                0,
+                u64::from(num_candidates) * 16,
+            );
+        }
         let submission = self.queue.submit(std::iter::once(encoder.finish()));
         *self.evaluation_submission.lock().unwrap() = Some(submission);
     }
@@ -183,6 +210,21 @@ impl GpuContext {
         scores
     }
 
+    /// Upload the cover map read by candidates that name their layer
+    /// (`CandidateParams::cover_layer`): one 1-based layer index per canvas
+    /// pixel, row-major, 0 where no shape covers it.
+    pub fn upload_cover(&self, cover: &[u32]) {
+        self.queue
+            .write_buffer(&self.cover_buffer, 0, bytemuck::cast_slice(cover));
+    }
+
+    /// Upload how much each canvas pixel's error counts, row-major; all ones
+    /// scores every pixel alike.
+    pub fn upload_importance(&self, weights: &[f32]) {
+        self.queue
+            .write_buffer(&self.importance_buffer, 0, bytemuck::cast_slice(weights));
+    }
+
     /// Evaluate any population in bounded submissions; only used by the generation worker.
     pub fn evaluate_candidates(&self, candidates: &[CandidateParams]) -> Vec<f32> {
         let mut scores = Vec::with_capacity(candidates.len());
@@ -197,6 +239,45 @@ impl GpuContext {
             let start = std::time::Instant::now();
             self.dispatch_mse_evaluation(part);
             scores.extend(self.read_fitness_scores());
+            self.control
+                .evaluated
+                .fetch_add(part.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.control.evaluation_ns.fetch_add(
+                start.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        scores
+    }
+
+    /// Like `evaluate_candidates`, but with `solve_colors` set each tinted
+    /// candidate is scored with, and given, its best color and opacity.
+    pub fn evaluate_and_solve(&self, candidates: &mut [CandidateParams]) -> Vec<f32> {
+        if !self.solve_colors {
+            return self.evaluate_candidates(candidates);
+        }
+        let mut scores = Vec::with_capacity(candidates.len());
+        let pixels = u64::from(self.canvas_size.0) * u64::from(self.canvas_size.1);
+        let chunk =
+            ((256 * 1024 * 1024 / pixels.max(1)) as usize).clamp(1, self.batch_size as usize);
+        for part in candidates.chunks_mut(chunk) {
+            if !self.control.checkpoint() {
+                return Vec::new();
+            }
+            let start = std::time::Instant::now();
+            self.dispatch(part, true);
+            scores.extend(self.read_fitness_scores());
+            let slice = self.solved_staging.slice(..part.len() as u64 * 16);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            self.device.poll(wgpu::Maintain::Wait);
+            {
+                let data = slice.get_mapped_range();
+                let solved: &[[f32; 4]] = bytemuck::cast_slice(&data);
+                for (candidate, &[r, g, b, alpha]) in part.iter_mut().zip(solved) {
+                    (candidate.r, candidate.g, candidate.b, candidate.alpha) = (r, g, b, alpha);
+                }
+            }
+            self.solved_staging.unmap();
             self.control
                 .evaluated
                 .fetch_add(part.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -613,6 +694,33 @@ impl GpuContext {
             mapped_at_creation: false,
         });
 
+        let solved_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Solved Colors Buffer"),
+            size: (16 * batch_size) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let solved_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Solved Colors Staging Buffer"),
+            size: (16 * batch_size) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let cover_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Cover Buffer"),
+            size: 4 * u64::from(target_size.0) * u64::from(target_size.1),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let importance_buffer = wgpu::util::DeviceExt::create_buffer_init(&*device, &wgpu::util::BufferInitDescriptor {
+            label: Some("Importance Buffer"),
+            contents: bytemuck::cast_slice(&vec![1.0f32; target_size.0 as usize * target_size.1 as usize]),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
         // Pipelines
         let mse_pipeline = MsePipeline::new(&device);
         let composite_pipeline = CompositePipeline::new(&device);
@@ -644,6 +752,18 @@ impl GpuContext {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: cover_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: solved_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: importance_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -753,6 +873,12 @@ impl GpuContext {
             fitness_buffer,
             fitness_staging,
             uniform_buffer,
+            cover_buffer,
+            importance_buffer,
+            solved_buffer,
+            solved_staging,
+            solve_colors: false,
+            solve_alpha: settings.evolve_opacity,
             canvas_size: target_size,
             batch_size,
             num_shapes,
@@ -924,6 +1050,265 @@ mod hardware_tests {
     use std::sync::atomic::Ordering;
 
     #[test]
+    #[ignore = "requires GPU; checks that pixels covered by a higher layer do not count"]
+    fn covered_pixels_do_not_count_for_a_named_layer() {
+        let settings = Settings {
+            shape_resolution: 16,
+            max_texture_size: 32,
+            ..Settings::default()
+        };
+        let gpu = GpuContext::new(
+            &vec![255; 32 * 32 * 4],
+            (32, 32),
+            &[ShapeLayer {
+                pixels: vec![255; 16 * 16 * 4],
+            }],
+            &settings,
+        )
+        .unwrap();
+        gpu.clear_canvas();
+        let mut candidate = CandidateParams {
+            shape_index: 0,
+            x: 8.0,
+            y: 8.0,
+            rotation: 0.0,
+            scale: 1.0,
+            scale_y: 1.0,
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            alpha: 1.0,
+            use_original_color: 1.0,
+            hue_shift: 0.0,
+            saturation_scale: 1.0,
+            brightness_scale: 1.0,
+            cover_layer: 0.0,
+            pattern_color: 0,
+        };
+        // Layer 2 covers the left half of the 16 px candidate.
+        let cover: Vec<u32> = (0..32 * 32).map(|p| if p % 32 < 8 { 2 } else { 0 }).collect();
+        gpu.upload_cover(&cover);
+        let unnamed = gpu.evaluate_candidates(&[candidate])[0];
+        candidate.cover_layer = 2.0;
+        let on_top = gpu.evaluate_candidates(&[candidate])[0];
+        candidate.cover_layer = 1.0;
+        let below = gpu.evaluate_candidates(&[candidate])[0];
+        assert!(unnamed < 0.0);
+        assert_eq!(on_top, unnamed);
+        assert!((below - unnamed / 2.0).abs() < 1e-3 * unnamed.abs(), "{below} vs {unnamed}");
+    }
+
+    #[test]
+    #[ignore = "requires GPU; checks the closed-form color and opacity of tinted brushes"]
+    fn solved_colors_score_what_they_paint_and_beat_nearby_colors() {
+        for perceptual_scoring in [false, true] {
+            check_solved_colors(perceptual_scoring);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GPU; importance scales each pixel's error in both evaluation passes"]
+    fn importance_weights_scores_and_solved_colors() {
+        let side = 32u32;
+        let settings = Settings {
+            shape_resolution: 16,
+            max_texture_size: side,
+            evolve_opacity: false,
+            ..Settings::default()
+        };
+        // Left half red, right half blue.
+        let target: Vec<u8> = (0..side * side)
+            .flat_map(|p| if p % side < side / 2 { [220, 30, 30, 255] } else { [30, 30, 220, 255] })
+            .collect();
+        let square = ShapeLayer { pixels: vec![255; 16 * 16 * 4] };
+        let mut gpu = GpuContext::new(&target, (side, side), &[square], &settings).unwrap();
+        let candidate = CandidateParams {
+            shape_index: 0,
+            x: 16.0,
+            y: 16.0,
+            rotation: 0.0,
+            scale: 1.5,
+            scale_y: 1.5,
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            alpha: 1.0,
+            use_original_color: 0.0,
+            hue_shift: 0.0,
+            saturation_scale: 1.0,
+            brightness_scale: 1.0,
+            cover_layer: 0.0,
+            pattern_color: 0,
+        };
+        let plain = gpu.evaluate_candidates(&[candidate])[0];
+        gpu.upload_importance(&vec![2.0; (side * side) as usize]);
+        let doubled = gpu.evaluate_candidates(&[candidate])[0];
+        assert!((doubled - 2.0 * plain).abs() <= 1e-3 * plain.abs(), "{doubled} vs 2 × {plain}");
+
+        gpu.solve_colors = true;
+        for (left, expected) in [(true, [220.0, 30.0, 30.0]), (false, [30.0, 30.0, 220.0])] {
+            let weights: Vec<f32> = (0..side * side)
+                .map(|p| if (p % side < side / 2) == left { 1.0 } else { 0.0 })
+                .collect();
+            gpu.upload_importance(&weights);
+            let mut solved = [candidate];
+            gpu.evaluate_and_solve(&mut solved);
+            let got = [solved[0].r, solved[0].g, solved[0].b].map(|c| c * 255.0);
+            assert!(
+                got.iter().zip(expected).all(|(g, e)| (g - e).abs() < 3.0),
+                "only the {} half counts: {got:?}",
+                if left { "left" } else { "right" }
+            );
+        }
+    }
+
+    fn check_solved_colors(perceptual_scoring: bool) {
+        let side = 64u32;
+        let res = 16u32;
+        let settings = Settings {
+            shape_resolution: res,
+            max_texture_size: side,
+            evolve_opacity: true,
+            perceptual_scoring,
+            luma_weight: 2.0,
+            ..Settings::default()
+        };
+        // Mid-range target and canvas keep the best colors away from the clamps.
+        let target: Vec<u8> = (0..side * side)
+            .flat_map(|p| {
+                let (x, y) = (p % side, p / side);
+                [60 + (x * 2) as u8, 70 + (y * 2) as u8, 180 - ((x + y) % 97) as u8, 255]
+            })
+            .collect();
+        let shape: Vec<u8> = (0..res * res)
+            .flat_map(|p| {
+                let (x, y) = (p % res, p / res);
+                let shade = 120 + (x * 8) as u8;
+                [shade, shade, shade, if y < 2 { 0 } else { 100 + (y * 9) as u8 }]
+            })
+            .collect();
+        let mut gpu =
+            GpuContext::new(&target, (side, side), &[ShapeLayer { pixels: shape }], &settings).unwrap();
+        gpu.solve_colors = true;
+        let base = CandidateParams {
+            shape_index: 0,
+            x: 32.0,
+            y: 32.0,
+            rotation: 0.0,
+            scale: 4.0,
+            scale_y: 4.0,
+            r: 0.4,
+            g: 0.5,
+            b: 0.6,
+            alpha: 1.0,
+            use_original_color: 0.0,
+            hue_shift: 0.0,
+            saturation_scale: 1.0,
+            brightness_scale: 1.0,
+            cover_layer: 0.0,
+            pattern_color: 0,
+        };
+        gpu.composite_shape(&base);
+        gpu.composite_shape(&CandidateParams { x: 20.0, y: 40.0, scale: 2.0, scale_y: 2.0, r: 0.7, g: 0.3, b: 0.5, rotation: 0.7, ..base });
+
+        let mut rng = <rand::rngs::SmallRng as rand::SeedableRng>::seed_from_u64(3);
+        let mut solved: Vec<CandidateParams> = (0..20)
+            .map(|_| {
+                let scale = rand::Rng::gen_range(&mut rng, 0.6..3.0);
+                CandidateParams {
+                    x: rand::Rng::gen_range(&mut rng, 0.0..64.0),
+                    y: rand::Rng::gen_range(&mut rng, 0.0..64.0),
+                    scale,
+                    scale_y: scale,
+                    rotation: rand::Rng::gen_range(&mut rng, 0.0..6.3),
+                    alpha: 0.5,
+                    ..base
+                }
+            })
+            .collect();
+        let scores = gpu.evaluate_and_solve(&mut solved);
+        let repainted = gpu.evaluate_candidates(&solved);
+        for ((candidate, &score), &check) in solved.iter().zip(&scores).zip(&repainted) {
+            assert!(score < 0.0, "{score}");
+            assert!((score - check).abs() <= 1e-3 * score.abs(), "solved {score} vs painted {check}");
+            let mut nearby = Vec::new();
+            let color = 0.0..=1.0_f32;
+            for step in [-0.04_f32, 0.04] {
+                for channel in 0..3 {
+                    let mut rgb = [candidate.r, candidate.g, candidate.b];
+                    rgb[channel] += step;
+                    if color.contains(&rgb[channel]) {
+                        nearby.push(CandidateParams { r: rgb[0], g: rgb[1], b: rgb[2], ..*candidate });
+                    }
+                }
+                if (0.1..=1.0).contains(&(candidate.alpha + step)) {
+                    nearby.push(CandidateParams { alpha: candidate.alpha + step, ..*candidate });
+                }
+            }
+            assert!(!nearby.is_empty());
+            for (other, nearby_score) in nearby.iter().zip(gpu.evaluate_candidates(&nearby)) {
+                assert!(
+                    nearby_score >= score - 1e-3 * score.abs(),
+                    "{other:?} scores {nearby_score}, solved {candidate:?} only {score}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GPU; checks that two-tone brushes paint body and pattern dyes"]
+    fn two_tone_brush_paints_body_and_pattern_dyes() {
+        let settings = Settings {
+            shape_resolution: 16,
+            max_texture_size: 32,
+            use_original_colors: true,
+            ..Settings::default()
+        };
+        // Body shade (red channel) on the left half, pattern shade (green) on the right.
+        let brush: Vec<u8> = (0..16 * 16)
+            .flat_map(|i| if i % 16 < 8 { [255, 0, 0, 255] } else { [0, 128, 0, 255] })
+            .collect();
+        let target: Vec<u8> = (0..32 * 32)
+            .flat_map(|i| if i % 32 < 16 { [249, 128, 29, 255] } else { [30, 34, 85, 255] })
+            .collect();
+        let gpu = GpuContext::new(&target, (32, 32), &[ShapeLayer { pixels: brush }], &settings).unwrap();
+        gpu.clear_canvas();
+        let fish = CandidateParams {
+            shape_index: 0,
+            x: 16.0,
+            y: 16.0,
+            rotation: 0.0,
+            scale: 2.0,
+            scale_y: 2.0,
+            r: 249.0 / 255.0,
+            g: 128.0 / 255.0,
+            b: 29.0 / 255.0,
+            alpha: 1.0,
+            use_original_color: 2.0,
+            hue_shift: 0.0,
+            saturation_scale: 1.0,
+            brightness_scale: 1.0,
+            cover_layer: 0.0,
+            pattern_color: 0x3C44AA,
+        };
+        let swapped = CandidateParams {
+            r: 60.0 / 255.0,
+            g: 68.0 / 255.0,
+            b: 170.0 / 255.0,
+            pattern_color: 0xF9801D,
+            ..fish
+        };
+        let scores = gpu.evaluate_candidates(&[fish, swapped]);
+        assert!(scores[0] < scores[1], "{scores:?}");
+
+        gpu.composite_shape(&fish);
+        let canvas = crate::io::output::read_canvas_image(&gpu).unwrap();
+        let near = |a: &[u8], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2);
+        assert!(near(&canvas.get_pixel(4, 16).0[..3], [249, 128, 29]), "{:?}", canvas.get_pixel(4, 16));
+        assert!(near(&canvas.get_pixel(27, 16).0[..3], [30, 34, 85]), "{:?}", canvas.get_pixel(27, 16));
+    }
+
+    #[test]
     #[ignore = "requires GPU; validates scene export against exact rendered pixels"]
     fn exported_scene_reconstructs_keyframes_and_interpolated_frames() {
         let settings = Settings {
@@ -956,7 +1341,7 @@ mod hardware_tests {
             [128, 128, 128, 255].repeat(32 * 32),
             (32, 32),
         );
-        let candidates = generator.generate_batch(3, 0, (32, 32), 2);
+        let candidates = generator.generate_batch(3, (32, 32), 2);
         let mut pipeline = crate::algorithm::VideoPipeline::new();
         pipeline.record_placed_shape(candidates[0]);
         pipeline.record_placed_shape(candidates[1]);
@@ -1019,7 +1404,8 @@ mod hardware_tests {
                     hue_shift: s.hue_turns,
                     saturation_scale: s.saturation,
                     brightness_scale: s.brightness,
-                    _padding: [0.0; 2],
+                    cover_layer: 0.0,
+                    pattern_color: 0,
                 });
             }
             assert_eq!(
@@ -1172,7 +1558,7 @@ mod hardware_tests {
             vec![255; 32 * 32 * 4],
             (32, 32),
         );
-        let candidates = generator.generate_batch(2300, 0, (32, 32), 1);
+        let candidates = generator.generate_batch(2300, (32, 32), 1);
         let scores = gpu.evaluate_candidates(&candidates);
         assert_eq!(scores.len(), candidates.len());
         assert!(scores.iter().all(|s| s.is_finite()));
@@ -1194,7 +1580,7 @@ mod hardware_tests {
         };
         let mut pipeline = crate::algorithm::VideoPipeline::new();
         pipeline.record_placed_shape(candidates[0]);
-        pipeline.adapt_to_new_frame(&gpu, &mut generator, &video_settings);
+        pipeline.adapt_to_new_frame(&gpu, &mut generator, &video_settings, &[]);
         pipeline.grow_population(&gpu, &mut generator, &video_settings);
         pipeline.render_interpolated_frame(&gpu, 0.5);
         let control = gpu.control.clone();
@@ -1247,7 +1633,7 @@ mod hardware_tests {
             vec![220; 512 * 512 * 4],
             (512, 512),
         );
-        let candidates = generator.generate_batch(2000, 0, (512, 512), 1);
+        let candidates = generator.generate_batch(2000, (512, 512), 1);
         let reference = gpu.evaluate_candidates(&candidates);
         for (label, chunk) in [
             ("256-candidate chunks", 256),
