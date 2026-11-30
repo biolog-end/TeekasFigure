@@ -25,6 +25,7 @@ use crate::settings::Settings;
 
 fn main() {
     env_logger::init();
+    install_crash_log_hook();
     log::info!("TeekasFigure starting...");
 
     if let Err(e) = run() {
@@ -32,6 +33,31 @@ fn main() {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }
+}
+
+/// Write uncaught panics with a backtrace to `<base_dir>/logs/crash.log` so
+/// crashes are diagnosable even when launched without a console window.
+fn install_crash_log_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let base_dir = io::media_loader::get_base_dir();
+        let logs_dir = base_dir.join("logs");
+        if std::fs::create_dir_all(&logs_dir).is_ok() {
+            let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            let entry = format!(
+                "=== Panic at {timestamp} ===\n{info}\nBacktrace:\n{backtrace}\n\n"
+            );
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(logs_dir.join("crash.log"))
+            {
+                let _ = std::io::Write::write_all(&mut file, entry.as_bytes());
+            }
+        }
+        default_hook(info);
+    }));
 }
 
 fn run() -> Result<(), AppError> {
@@ -46,7 +72,7 @@ fn run() -> Result<(), AppError> {
     }
 
     // 3. Load settings.toml (the UI pulls its initial values from here). An
-    //    invalid file is not fatal — the Settings screen lets the user fix it
+    //    invalid file is not fatal - the Settings screen lets the user fix it
     //    and revalidates before starting.
     let settings_path = base_dir.join("settings.toml");
     let settings = Settings::load_or_create(&settings_path)?;

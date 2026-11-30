@@ -31,6 +31,9 @@ vram_budget_mb = 2048
 # Compare BT.709 luma/chroma instead of RGB in ALL generation modes.
 # The luma weight is a tunable artistic preference, not a physiological constant.
 perceptual_scoring = false
+# Compare colors in OKLab instead; cannot be on together with perceptual_scoring.
+# luma_weight then weighs OKLab lightness L against a and b.
+oklab_scoring = false
 luma_weight = 1.0
 
 # Minimum scale factor at max_shapes (0.01–1.0)
@@ -51,11 +54,11 @@ displacement_weight = 0.01
 # Scene-change tolerance for video mode (-10.0–10.0). A living shape only dies when,
 # even at its best low-movement position with resampled color, it makes its own
 # region worse than this per-pixel error threshold (i.e. the target pixels under it
-# changed drastically — a real scene change). Larger = shapes are kept more
+# changed drastically - a real scene change). Larger = shapes are kept more
 # aggressively (denser, more coherent); smaller = shapes die more eagerly.
 # NEGATIVE values are allowed and make the test STRICT: a shape must actively
 # IMPROVE its region by at least |value| per pixel to survive (and a reborn shape
-# must improve by that much to be placed) — more turnover, more aggressive rebuild.
+# must improve by that much to be placed) - more turnover, more aggressive rebuild.
 scene_change_tolerance = 0.005
 
 # Number of linearly-interpolated frames inserted between two evolved keyframes (0–20).
@@ -78,7 +81,7 @@ export_scene = false
 # Use the shapes' ORIGINAL colors instead of tinting them (true/false). Default false.
 # When false (default), shapes are loaded from input_shapes/ as grayscale brushes and
 # tinted with colors sampled from the target image (classic behaviour). When true,
-# shapes are loaded from raw_shapes/ KEEPING their original RGB colors — the algorithm
+# shapes are loaded from raw_shapes/ KEEPING their original RGB colors - the algorithm
 # never recolors them, it only places/moves/rotates/scales them as-is. Put your colored
 # PNG shapes (ideally with transparency) into a raw_shapes/ folder next to the executable.
 use_original_colors = false
@@ -91,6 +94,10 @@ grid_search = false
 # Spend more shapes where a viewer looks: the main object and its focal points
 # (faces, eyes). Needs the models/ folder next to the executable.
 importance_map = false
+
+# Use MobPainter neural stroke proposals instead of the plain evolution (original
+# colors with BT.709 or OKLab scoring) when its models are present in models/.
+neural_proposals = true
 
 # Allow NON-UNIFORM (per-axis) scaling of shapes (true/false). Default false.
 # When false (default), a shape's width and height scale together (uniform zoom).
@@ -145,7 +152,7 @@ shulker_colors = true
 
 # After each completed keyframe (video) or image, drop shapes whose visible pixel
 # footprint is zero (fully covered by later shapes) and evolve replacements into
-# the freed slots. Important for Minecraft exports — a hidden mob still eats the
+# the freed slots. Important for Minecraft exports - a hidden mob still eats the
 # playback budget without contributing anything. Default false. Slower.
 efficient_figure_usage = false
 
@@ -228,7 +235,9 @@ pub struct Settings {
     pub vram_budget_mb: u32,
     /// Use normalized weighted BT.709 Y'CbCr squared error in all modes.
     pub perceptual_scoring: bool,
-    /// Relative weight of luma; each chroma channel has weight 1.
+    /// Use normalized weighted OKLab squared error instead.
+    pub oklab_scoring: bool,
+    /// Relative weight of luma (OKLab: lightness); each chroma channel has weight 1.
     pub luma_weight: f32,
     /// Saved preparation controls; preparation creates a separate target file.
     pub palette_adaptation: crate::io::palette_adaptation::Options,
@@ -264,6 +273,8 @@ pub struct Settings {
     pub grid_search: bool,
     /// Weight the error by an importance map of the object and its focal points.
     pub importance_map: bool,
+    /// Seed evolutionary search with MobPainter neural proposals when models exist in `models/`.
+    pub neural_proposals: bool,
     /// Allow non-uniform (per-axis) scaling so shapes can stretch/squash along a single axis (true)
     /// or only scale uniformly (false).
     pub evolve_non_uniform_scale: bool,
@@ -332,6 +343,7 @@ impl Default for Settings {
             max_texture_size: 512,
             vram_budget_mb: 2048,
             perceptual_scoring: false,
+            oklab_scoring: false,
             luma_weight: 1.0,
             palette_adaptation: crate::io::palette_adaptation::Options::default(),
             scale_min: 0.02,
@@ -348,6 +360,7 @@ impl Default for Settings {
             use_original_colors: false,
             grid_search: false,
             importance_map: false,
+            neural_proposals: true,
             evolve_non_uniform_scale: false,
             evolve_hue: false,
             evolve_saturation: false,
@@ -447,6 +460,15 @@ impl Settings {
         Ok(())
     }
 
+    /// Luma weight the scoring uses; zero means plain RGB.
+    pub fn scoring_luma_weight(&self) -> f32 {
+        if self.perceptual_scoring || self.oklab_scoring {
+            self.luma_weight
+        } else {
+            0.0
+        }
+    }
+
     /// Validate mathematical domains. Slider ranges are recommendations; physical
     /// GPU and working-memory checks happen separately before allocation.
     pub fn validate(&self) -> Result<(), AppError> {
@@ -475,6 +497,13 @@ impl Settings {
         self.validate_f32("scale_max", self.scale_max, f32::MIN_POSITIVE, f32::MAX)?;
         self.validate_f32("survival_rate", self.survival_rate, f32::MIN_POSITIVE, 1.0)?;
         self.validate_f32("luma_weight", self.luma_weight, f32::MIN_POSITIVE, f32::MAX)?;
+        if self.perceptual_scoring && self.oklab_scoring {
+            return Err(AppError::SettingsValidation {
+                name: "oklab_scoring".to_string(),
+                value: "true".to_string(),
+                range: "false while perceptual_scoring = true".to_string(),
+            });
+        }
         self.validate_f32("max_dyed_share", self.max_dyed_share, 0.0, 1.0)?;
         self.validate_f32(
             "displacement_weight",
@@ -612,6 +641,158 @@ pub fn delete_preset(dir: &Path, name: &str) -> Result<(), AppError> {
     })
 }
 
+/// Identifier of a preset bundled directly in the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinPresetId {
+    MobsFast,
+    MobsQuality,
+    TintedFast,
+    TintedQuality,
+}
+
+impl BuiltinPresetId {
+    /// Stable identifier used when persisting the selected preset to `ui_state.toml`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::MobsFast => "mobs_fast",
+            Self::MobsQuality => "mobs_quality",
+            Self::TintedFast => "tinted_fast",
+            Self::TintedQuality => "tinted_quality",
+        }
+    }
+
+    /// Parse a persisted built-in preset key.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "mobs_fast" => Some(Self::MobsFast),
+            "mobs_quality" => Some(Self::MobsQuality),
+            "tinted_fast" => Some(Self::TintedFast),
+            "tinted_quality" => Some(Self::TintedQuality),
+            _ => None,
+        }
+    }
+}
+
+/// A built-in preset available even when `presets/` is empty.
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltinPreset {
+    pub id: BuiltinPresetId,
+    pub en: &'static str,
+    pub ru: &'static str,
+}
+
+const BUILTIN_PRESETS: [BuiltinPreset; 4] = [
+    BuiltinPreset {
+        id: BuiltinPresetId::MobsFast,
+        en: "Mobs - fast",
+        ru: "Мобы - быстро",
+    },
+    BuiltinPreset {
+        id: BuiltinPresetId::MobsQuality,
+        en: "Mobs - accurate",
+        ru: "Мобы - точные",
+    },
+    BuiltinPreset {
+        id: BuiltinPresetId::TintedFast,
+        en: "Tinted - fast",
+        ru: "Тонированные - быстро",
+    },
+    BuiltinPreset {
+        id: BuiltinPresetId::TintedQuality,
+        en: "Tinted - accurate",
+        ru: "Тонированные - точные",
+    },
+];
+
+/// Return all built-in presets shipped with the app.
+pub fn builtin_presets() -> &'static [BuiltinPreset] {
+    &BUILTIN_PRESETS
+}
+
+/// Look up a built-in preset by its ID.
+pub fn find_builtin_preset(id: BuiltinPresetId) -> &'static BuiltinPreset {
+    BUILTIN_PRESETS
+        .iter()
+        .find(|p| p.id == id)
+        .expect("all BuiltinPresetId variants are listed in BUILTIN_PRESETS")
+}
+
+impl BuiltinPreset {
+    /// Build this preset's `Settings`.
+    pub fn settings(&self) -> Settings {
+        let base = Settings {
+            max_shapes: 280,
+            max_texture_size: 462,
+            perceptual_scoring: true,
+            oklab_scoring: false,
+            luma_weight: 1.0,
+            scale_min: 0.1,
+            scale_max: 8.5,
+            shape_resolution: 128,
+            mutations_per_shape: 50,
+            displacement_weight: 0.01,
+            scene_change_tolerance: 0.005,
+            interpolation_steps: 2,
+            target_fps: 12,
+            evolve_opacity: false,
+            evolve_rotation: true,
+            video_recolor: false,
+            efficient_figure_usage: true,
+            min_improvement: -0.5,
+            use_min_improvement: true,
+            max_rejections: 20,
+            survival_rate: 0.02,
+            children_per_parent: 49,
+            ..Settings::default()
+        };
+
+        match self.id {
+            BuiltinPresetId::MobsFast => Settings {
+                use_original_colors: true,
+                export_scene: true,
+                neural_proposals: true,
+                batch_size: 5000,
+                num_generations: 15,
+                ..base
+            },
+            BuiltinPresetId::MobsQuality => Settings {
+                use_original_colors: true,
+                export_scene: true,
+                // High-budget strong-selection evolution for maximum accuracy.
+                neural_proposals: false,
+                batch_size: 15000,
+                num_generations: 20,
+                ..base
+            },
+            BuiltinPresetId::TintedFast => Settings {
+                use_original_colors: false,
+                export_scene: false,
+                neural_proposals: false,
+                batch_size: 5000,
+                num_generations: 15,
+                ..base
+            },
+            BuiltinPresetId::TintedQuality => Settings {
+                use_original_colors: false,
+                export_scene: false,
+                neural_proposals: false,
+                batch_size: 15000,
+                num_generations: 15,
+                ..base
+            },
+        }
+    }
+
+    /// Build this preset's `Settings` while keeping the user's selected GPU
+    /// adapter and active shape set intact.
+    pub fn apply_preserving(&self, current: &Settings) -> Settings {
+        let mut s = self.settings();
+        s.gpu_adapter = current.gpu_adapter.clone();
+        s.shape_set = current.shape_set.clone();
+        s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +813,16 @@ mod tests {
         assert_eq!(settings.mutations_per_shape, 10);
         assert!((settings.displacement_weight - 0.01).abs() < f32::EPSILON);
         assert_eq!(settings.interpolation_steps, 2);
+    }
+
+    #[test]
+    fn oklab_excludes_perceptual_scoring() {
+        let both = Settings { perceptual_scoring: true, oklab_scoring: true, ..Settings::default() };
+        assert!(both.validate().is_err());
+        let oklab = Settings { oklab_scoring: true, luma_weight: 3.0, ..Settings::default() };
+        assert!(oklab.validate().is_ok());
+        assert_eq!(oklab.scoring_luma_weight(), 3.0);
+        assert_eq!(Settings { luma_weight: 3.0, ..Settings::default() }.scoring_luma_weight(), 0.0);
     }
 
     #[test]
@@ -750,5 +941,33 @@ mod tests {
         settings.mutations_per_shape = 50;
         settings.displacement_weight = 10.0;
         assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn builtin_presets_validate_and_preserve_device_and_set() {
+        let current = Settings {
+            gpu_adapter: Some("Test GPU".to_string()),
+            shape_set: Some("mobs_top_demo".to_string()),
+            ..Settings::default()
+        };
+        let presets = builtin_presets();
+        assert_eq!(presets.len(), 4);
+        for p in presets {
+            let applied = p.apply_preserving(&current);
+            assert!(applied.validate().is_ok(), "preset {} failed validate()", p.en);
+            assert_eq!(applied.gpu_adapter.as_deref(), Some("Test GPU"));
+            assert_eq!(applied.shape_set.as_deref(), Some("mobs_top_demo"));
+        }
+        let mobs_fast = find_builtin_preset(BuiltinPresetId::MobsFast).settings();
+        let mobs_acc = find_builtin_preset(BuiltinPresetId::MobsQuality).settings();
+        let tinted_fast = find_builtin_preset(BuiltinPresetId::TintedFast).settings();
+        let tinted_acc = find_builtin_preset(BuiltinPresetId::TintedQuality).settings();
+        assert!(mobs_fast.use_original_colors && mobs_fast.neural_proposals);
+        assert!(mobs_acc.use_original_colors && !mobs_acc.neural_proposals);
+        assert_eq!((mobs_fast.batch_size, mobs_fast.num_generations), (5000, 15));
+        assert_eq!((mobs_acc.batch_size, mobs_acc.num_generations), (15000, 20));
+        assert!(!tinted_fast.use_original_colors && !tinted_acc.use_original_colors);
+        assert_eq!((tinted_fast.batch_size, tinted_fast.num_generations), (5000, 15));
+        assert_eq!((tinted_acc.batch_size, tinted_acc.num_generations), (15000, 15));
     }
 }

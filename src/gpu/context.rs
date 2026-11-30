@@ -28,6 +28,9 @@ pub struct GpuContext {
     pub cover_buffer: wgpu::Buffer,
     /// Per canvas pixel, how much its error counts; ones until uploaded.
     pub importance_buffer: wgpu::Buffer,
+    /// OKLab mode: per-pixel target OKLab and canvas error, refreshed by
+    /// every evaluation. A placeholder otherwise.
+    pub lab_buffer: wgpu::Buffer,
     pub solved_buffer: wgpu::Buffer,
     solved_staging: wgpu::Buffer,
     /// `evaluate_and_solve` scores tinted brushes with their best color
@@ -39,6 +42,7 @@ pub struct GpuContext {
     pub num_shapes: u32,
     pub shape_resolution: u32,
     luma_weight: f32,
+    oklab: bool,
     // Pipeline resources
     pub mse_pipeline: MsePipeline,
     pub composite_pipeline: CompositePipeline,
@@ -114,7 +118,7 @@ impl GpuContext {
             displacement_weight: 0.0, // Set by caller if needed for video mode
             luma_weight: self.luma_weight,
             solve_alpha: u32::from(self.solve_alpha),
-            _padding: 0,
+            oklab: u32::from(self.oklab),
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -131,6 +135,15 @@ impl GpuContext {
                 label: Some("MSE Compute Pass"),
                 timestamp_writes: None,
             });
+            if self.oklab {
+                compute_pass.set_pipeline(&self.mse_pipeline.lab_pipeline);
+                compute_pass.set_bind_group(0, &self.mse_bind_group, &[]);
+                compute_pass.dispatch_workgroups(
+                    self.canvas_size.0.div_ceil(16),
+                    self.canvas_size.1.div_ceil(16),
+                    1,
+                );
+            }
             compute_pass.set_pipeline(if solve {
                 &self.mse_pipeline.solve_pipeline
             } else {
@@ -421,17 +434,15 @@ impl GpuContext {
         render_pass.set_pipeline(&self.blit_pipeline);
         render_pass.set_bind_group(0, &bind_group, &[]);
         let [x, y, width, height] = viewport;
+        if width < 1.0 || height < 1.0 || !width.is_finite() || !height.is_finite() {
+            return;
+        }
         let scale = (width / self.canvas_size.0 as f32).min(height / self.canvas_size.1 as f32);
-        let w = (self.canvas_size.0 as f32 * scale).max(1.0);
-        let h = (self.canvas_size.1 as f32 * scale).max(1.0);
-        render_pass.set_viewport(
-            x + (width - w) * 0.5,
-            y + (height - h) * 0.5,
-            w,
-            h,
-            0.0,
-            1.0,
-        );
+        let w = (self.canvas_size.0 as f32 * scale).clamp(1.0, width);
+        let h = (self.canvas_size.1 as f32 * scale).clamp(1.0, height);
+        let vx = (x + (width - w) * 0.5).max(0.0);
+        let vy = (y + (height - h) * 0.5).max(0.0);
+        render_pass.set_viewport(vx, vy, w, h, 0.0, 1.0);
         render_pass.draw(0..6, 0..1);
     }
 
@@ -721,6 +732,17 @@ impl GpuContext {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
+        let lab_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("OKLab Cache Buffer"),
+            size: if settings.oklab_scoring {
+                16 * u64::from(target_size.0) * u64::from(target_size.1)
+            } else {
+                16
+            },
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
         // Pipelines
         let mse_pipeline = MsePipeline::new(&device);
         let composite_pipeline = CompositePipeline::new(&device);
@@ -764,6 +786,10 @@ impl GpuContext {
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: importance_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: lab_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -875,6 +901,7 @@ impl GpuContext {
             uniform_buffer,
             cover_buffer,
             importance_buffer,
+            lab_buffer,
             solved_buffer,
             solved_staging,
             solve_colors: false,
@@ -884,7 +911,8 @@ impl GpuContext {
             num_shapes,
             shape_resolution,
             mse_pipeline,
-            luma_weight: if settings.perceptual_scoring { settings.luma_weight } else { 0.0 },
+            luma_weight: settings.scoring_luma_weight(),
+            oklab: settings.oklab_scoring,
             composite_pipeline,
             mse_bind_group,
             composite_sampler,
@@ -1101,9 +1129,64 @@ mod hardware_tests {
     #[test]
     #[ignore = "requires GPU; checks the closed-form color and opacity of tinted brushes"]
     fn solved_colors_score_what_they_paint_and_beat_nearby_colors() {
-        for perceptual_scoring in [false, true] {
-            check_solved_colors(perceptual_scoring);
+        for (perceptual_scoring, oklab_scoring) in [(false, false), (true, false), (false, true)] {
+            check_solved_colors(perceptual_scoring, oklab_scoring);
         }
+    }
+
+    #[test]
+    #[ignore = "requires GPU; OKLab scores match a CPU reference"]
+    fn oklab_scores_match_cpu_reference() {
+        let side = 32u32;
+        let settings = Settings {
+            shape_resolution: 16,
+            max_texture_size: side,
+            oklab_scoring: true,
+            luma_weight: 2.0,
+            ..Settings::default()
+        };
+        let target: Vec<u8> = (0..side * side)
+            .flat_map(|p| [(p % side * 8) as u8, (p / side * 8) as u8, 200 - (p % 97) as u8, 255])
+            .collect();
+        let square = ShapeLayer { pixels: vec![255; 16 * 16 * 4] };
+        let gpu = GpuContext::new(&target, (side, side), &[square], &settings).unwrap();
+        let whole = CandidateParams {
+            shape_index: 0,
+            x: 16.0,
+            y: 16.0,
+            rotation: 0.0,
+            scale: 2.0,
+            scale_y: 2.0,
+            r: 0.2,
+            g: 0.6,
+            b: 0.4,
+            alpha: 1.0,
+            use_original_color: 0.0,
+            hue_shift: 0.0,
+            saturation_scale: 1.0,
+            brightness_scale: 1.0,
+            cover_layer: 0.0,
+            pattern_color: 0,
+        };
+        gpu.clear_canvas();
+        // Scoring before the canvas changes must not leave stale cached errors.
+        gpu.evaluate_candidates(&[whole]);
+        gpu.composite_shape(&whole);
+        let canvas = crate::io::output::read_canvas_image(&gpu).unwrap().into_raw();
+        let score = gpu.evaluate_candidates(&[CandidateParams { r: 0.8, g: 0.4, b: 0.2, ..whole }])[0];
+
+        let error = |c: [u8; 3], t: &[u8]| {
+            let (a, b) = (crate::bench_image::oklab(c), crate::bench_image::oklab([t[0], t[1], t[2]]));
+            let d = [0, 1, 2].map(|i| a[i] - b[i]);
+            6.0 * (2.0 * d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / 4.0
+        };
+        let expected: f64 = canvas
+            .chunks_exact(4)
+            .zip(target.chunks_exact(4))
+            .map(|(c, t)| error([204, 102, 51], t) - error([c[0], c[1], c[2]], t))
+            .sum();
+        assert!(expected.abs() > 1.0, "{expected}");
+        assert!((f64::from(score) - expected).abs() <= 1e-3 * expected.abs(), "GPU {score} vs CPU {expected}");
     }
 
     #[test]
@@ -1162,7 +1245,7 @@ mod hardware_tests {
         }
     }
 
-    fn check_solved_colors(perceptual_scoring: bool) {
+    fn check_solved_colors(perceptual_scoring: bool, oklab_scoring: bool) {
         let side = 64u32;
         let res = 16u32;
         let settings = Settings {
@@ -1170,6 +1253,7 @@ mod hardware_tests {
             max_texture_size: side,
             evolve_opacity: true,
             perceptual_scoring,
+            oklab_scoring,
             luma_weight: 2.0,
             ..Settings::default()
         };
@@ -1231,6 +1315,10 @@ mod hardware_tests {
         for ((candidate, &score), &check) in solved.iter().zip(&scores).zip(&repainted) {
             assert!(score < 0.0, "{score}");
             assert!((score - check).abs() <= 1e-3 * score.abs(), "solved {score} vs painted {check}");
+            // OKLab colors are solved under the Y'CbCr error, so they need not be optimal.
+            if oklab_scoring {
+                continue;
+            }
             let mut nearby = Vec::new();
             let color = 0.0..=1.0_f32;
             for step in [-0.04_f32, 0.04] {
@@ -1674,5 +1762,265 @@ mod hardware_tests {
         let canvas = crate::io::output::read_canvas_image(&gpu).unwrap();
         assert!(canvas.pixels().any(|p| p[0] > 20));
         eprintln!("Visible shapes verified: {}", climber.placed_shapes);
+    }
+
+    #[test]
+    #[ignore = "requires GPU; dumps composite.wgsl and mse_eval.wgsl reference fixture for ml/tests/test_wgsl_parity.py"]
+    fn dump_wgsl_parity_fixture() {
+        use std::path::PathBuf;
+
+        let out_dir = PathBuf::from(
+            std::env::var("MOBPAINTER_PARITY_DIR")
+                .unwrap_or_else(|_| "ml/artifacts/wgsl_parity".to_string()),
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let raw_dir = PathBuf::from(
+            "minecraft/mob-exporter/run/teekasfigure_exports/mobs_top_20261120_195419_277/raw_shapes",
+        );
+        let shape_res = 128u32;
+        let (layers, sources) =
+            crate::io::shape_preprocessor::load_with_sources(&raw_dir, shape_res, true, 2048)
+                .expect("load 275 mob set");
+        assert_eq!(layers.len(), 275, "expected 275 mob brushes");
+
+        // Pick diverse brushes: plain, dyed, natural variant, two-tone tropical fish
+        let find = |pred: fn(&str) -> bool| -> usize {
+            sources
+                .iter()
+                .position(|p| pred(p.file_stem().and_then(|s| s.to_str()).unwrap_or("")))
+                .expect("matching brush")
+        };
+        let idx_plain = find(|s| !s.contains("__dye_") && !s.contains("__variant_") && !s.contains("__pattern_"));
+        let idx_dyed = find(|s| s.contains("__dye_"));
+        let idx_variant = find(|s| s.contains("__variant_") && !s.contains("__dye_"));
+        let idx_fish = find(|s| s.contains("__pattern_"));
+
+        // Save exact preprocessed RGBA8 of these 4 brushes (to verify loader + isolate shader parity)
+        let selected_indices = [idx_plain, idx_dyed, idx_variant, idx_fish];
+        for &idx in &selected_indices {
+            let img = image::RgbaImage::from_raw(shape_res, shape_res, layers[idx].pixels.clone())
+                .unwrap();
+            img.save(out_dir.join(format!("brush_{idx}.png"))).unwrap();
+        }
+
+        // Deterministic colorful 160x128 target
+        let (w, h) = (160u32, 128u32);
+        let mut target = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                target[i] = ((x * 255) / (w - 1)) as u8;
+                target[i + 1] = ((y * 255) / (h - 1)) as u8;
+                target[i + 2] = (((x + y * 2) * 3) % 256) as u8;
+                target[i + 3] = 255;
+            }
+        }
+        image::RgbaImage::from_raw(w, h, target.clone())
+            .unwrap()
+            .save(out_dir.join("target.png"))
+            .unwrap();
+
+        let candidates = vec![
+            // 0: plain mob, original color, rotated, sub-pixel center
+            CandidateParams {
+                shape_index: idx_plain as u32,
+                x: 52.3,
+                y: 48.7,
+                rotation: 0.73,
+                scale: 0.55,
+                scale_y: 0.55,
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                alpha: 1.0,
+                use_original_color: 1.0,
+                hue_shift: 0.0,
+                saturation_scale: 1.0,
+                brightness_scale: 1.0,
+                cover_layer: 0.0,
+                pattern_color: 0,
+            },
+            // 1: dyed mob, partial opacity, negative rotation, non-uniform scale
+            CandidateParams {
+                shape_index: idx_dyed as u32,
+                x: 108.6,
+                y: 66.2,
+                rotation: -1.42,
+                scale: 0.65,
+                scale_y: 0.45,
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                alpha: 0.72,
+                use_original_color: 1.0,
+                hue_shift: 0.0,
+                saturation_scale: 1.0,
+                brightness_scale: 1.0,
+                cover_layer: 0.0,
+                pattern_color: 0,
+            },
+            // 2: two-tone tropical fish (orange body 0xF9801D, blue pattern 0x3C44AA)
+            CandidateParams {
+                shape_index: idx_fish as u32,
+                x: 80.5,
+                y: 84.5,
+                rotation: 2.15,
+                scale: 0.70,
+                scale_y: 0.70,
+                r: 249.0 / 255.0,
+                g: 128.0 / 255.0,
+                b: 29.0 / 255.0,
+                alpha: 1.0,
+                use_original_color: 2.0,
+                hue_shift: 0.0,
+                saturation_scale: 1.0,
+                brightness_scale: 1.0,
+                cover_layer: 0.0,
+                pattern_color: 0x3C44AA,
+            },
+            // 3: natural variant with non-neutral HSV evolution, partially out of bounds
+            CandidateParams {
+                shape_index: idx_variant as u32,
+                x: 18.2,
+                y: 102.8,
+                rotation: -0.35,
+                scale: 0.80,
+                scale_y: 0.80,
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                alpha: 0.85,
+                use_original_color: 1.0,
+                hue_shift: 0.25,
+                saturation_scale: 1.25,
+                brightness_scale: 0.85,
+                cover_layer: 0.0,
+                pattern_color: 0,
+            },
+            // 4: tinted mode (use_original_color = 0.0)
+            CandidateParams {
+                shape_index: idx_plain as u32,
+                x: 132.0,
+                y: 30.0,
+                rotation: 1.05,
+                scale: 0.50,
+                scale_y: 0.50,
+                r: 0.25,
+                g: 0.75,
+                b: 0.55,
+                alpha: 0.90,
+                use_original_color: 0.0,
+                hue_shift: 0.0,
+                saturation_scale: 1.0,
+                brightness_scale: 1.0,
+                cover_layer: 0.0,
+                pattern_color: 0,
+            },
+        ];
+
+        // Evaluate mse_eval.wgsl under all 4 scoring modes on an initial canvas with 1 shape placed
+        let scoring_modes = [
+            ("rgb", false, false, 1.0f32),
+            ("ycbcr_w1", true, false, 1.0f32),
+            ("ycbcr_w6", true, false, 6.0f32),
+            ("oklab_w2", false, true, 2.0f32),
+        ];
+
+        let mut fitness_by_mode = serde_json::Map::new();
+        for (mode_name, perceptual, oklab, luma_w) in scoring_modes {
+            let settings = Settings {
+                batch_size: 64,
+                shape_resolution: shape_res,
+                max_texture_size: w.max(h),
+                use_original_colors: true,
+                perceptual_scoring: perceptual,
+                oklab_scoring: oklab,
+                luma_weight: luma_w,
+                ..Settings::default()
+            };
+            let gpu = GpuContext::new(&target, (w, h), &layers, &settings).unwrap();
+            gpu.clear_canvas();
+            // Place candidate 0 first so canvas is non-black when scoring all candidates
+            gpu.composite_shape(&candidates[0]);
+            if mode_name == "ycbcr_w1" {
+                let c0 = crate::io::output::read_canvas_image(&gpu).unwrap();
+                c0.save(out_dir.join("canvas_after_0.png")).unwrap();
+            }
+            let scores = gpu.evaluate_candidates(&candidates);
+            fitness_by_mode.insert(
+                mode_name.to_string(),
+                serde_json::json!({
+                    "perceptual_scoring": perceptual,
+                    "oklab_scoring": oklab,
+                    "luma_weight": luma_w,
+                    "scores": scores,
+                }),
+            );
+
+            // Composite remaining candidates sequentially on the primary mode to verify multi-step compositing
+            if mode_name == "ycbcr_w1" {
+                for (step, c) in candidates.iter().enumerate().skip(1) {
+                    gpu.composite_shape(c);
+                    let img = crate::io::output::read_canvas_image(&gpu).unwrap();
+                    img.save(out_dir.join(format!("canvas_after_{step}.png"))).unwrap();
+                }
+            }
+        }
+
+        let cand_json: Vec<serde_json::Value> = candidates
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "shape_index": c.shape_index,
+                    "x": c.x,
+                    "y": c.y,
+                    "rotation": c.rotation,
+                    "scale": c.scale,
+                    "scale_y": c.scale_y,
+                    "r": c.r,
+                    "g": c.g,
+                    "b": c.b,
+                    "alpha": c.alpha,
+                    "use_original_color": c.use_original_color,
+                    "hue_shift": c.hue_shift,
+                    "saturation_scale": c.saturation_scale,
+                    "brightness_scale": c.brightness_scale,
+                    "pattern_color": c.pattern_color,
+                })
+            })
+            .collect();
+
+        let source_stems: Vec<String> = sources
+            .iter()
+            .map(|p| p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string())
+            .collect();
+
+        let bv_settings = Settings {
+            use_original_colors: true,
+            ..Settings::default()
+        };
+        let rust_group_count =
+            crate::algorithm::brush_variants::BrushVariants::load(&sources, &layers, &bv_settings)
+                .map(|v| v.group_count())
+                .unwrap_or(layers.len());
+
+        let manifest = serde_json::json!({
+            "canvas_width": w,
+            "canvas_height": h,
+            "shape_resolution": shape_res,
+            "num_brushes": layers.len(),
+            "num_groups": rust_group_count,
+            "selected_indices": selected_indices,
+            "source_stems": source_stems,
+            "candidates": cand_json,
+            "fitness_by_mode": fitness_by_mode,
+        });
+        std::fs::write(
+            out_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        eprintln!("Wrote WGSL parity fixture to {}", out_dir.display());
     }
 }

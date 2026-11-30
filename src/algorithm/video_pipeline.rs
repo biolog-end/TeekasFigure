@@ -10,21 +10,23 @@
 // - Each shape mutates locally (small position/rotation/scale changes) and may
 //   recolor in place to match the new frame's colors. Movement is penalised.
 // - A shape DIES only when, even at its best low-movement position, it would
-//   make its own region noticeably worse per pixel — i.e. the target pixels
+//   make its own region noticeably worse per pixel - i.e. the target pixels
 //   under it changed drastically (a real scene change). Redundant shapes
 //   (delta ≈ 0) and contributing shapes (delta < 0) always survive, which
 //   preserves density and coherence.
 //
 // Linear interpolation between keyframes is implemented in this module too,
 // so callers can request N intermediate frames generated purely from
-// shape parameter lerp — no evolution, no GPU eval, just composition.
+// shape parameter lerp - no evolution, no GPU eval, just composition.
 
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
 use super::grid_search::{GridConfig, GridSearch};
 use super::motion::Motion;
-use super::hill_climber::evolve_candidates;
+use super::hill_climber::{evolve_candidates, evolve_neural_candidates};
+use super::neural_proposal::NeuralProposalModel;
+use super::optical_flow::OpticalFlow;
 use super::scene_cut::{lost_share, Luma};
 use super::CandidateGenerator;
 use crate::gpu::GpuContext;
@@ -41,15 +43,15 @@ pub struct PlacedShapeRecord {
     pub params: CandidateParams,
     /// Parameters from the PREVIOUS keyframe (for movement penalty and interpolation).
     pub prev_params: CandidateParams,
-    /// `true` if this shape was created on the current keyframe — used to fade-in
+    /// `true` if this shape was created on the current keyframe - used to fade-in
     /// during interpolation instead of popping.
     pub just_born: bool,
-    /// Score the shape had when it was placed (negative = improvement);
-    /// `None` until its first adaptation for shapes placed without one.
+    /// Score at the shape's first adaptation (negative = improvement), `None`
+    /// before it. Not its placement score: nothing covered it then.
     pub birth_score: Option<f32>,
 }
 
-/// Snapshot of a shape that died on the current keyframe — kept for one
+/// Snapshot of a shape that died on the current keyframe - kept for one
 /// transition so it can fade out during interpolation.
 #[derive(Clone, Copy, Debug)]
 struct DyingShape {
@@ -65,6 +67,21 @@ pub(super) const SCENE_CUT_LOST_SHARE: f32 = 0.7;
 /// Search rounds per shape per keyframe; each looks closer around the best
 /// fit so far.
 const ADAPT_ROUNDS: u32 = 5;
+
+/// Largest shift of one local mutation at full reach, as a share of the
+/// canvas side.
+const SHIFT: f32 = 0.03;
+
+/// Largest turn of one local mutation at full reach, in radians.
+const TURN: f32 = 0.15;
+
+/// Largest rescale of one local mutation at full reach, as a share.
+const RESCALE: f32 = 0.1;
+
+/// Mutation reach of an adaptation round.
+fn round_reach(round: u32) -> f32 {
+    0.5f32.powi(round as i32)
+}
 
 /// A shape scoring less than this share of its score at birth is replaced.
 const WORN_OUT_SHARE: f32 = 0.5;
@@ -103,15 +120,27 @@ pub struct VideoPipeline {
     pub use_grid: bool,
     /// Shapes first ride along with the motion under them, then adapt.
     pub use_flow: bool,
+    /// Dense flow for riding along; block matching without it.
+    optical_flow: Option<OpticalFlow>,
+    /// Pixels of the latest keyframe, kept for the optical flow.
+    previous_frame: Option<Vec<u8>>,
     /// Scores of the current canvas; laid out by the first search after the
     /// canvas changed outside of it.
     grid: Option<GridSearch>,
+    /// Optional MobPainter neural proposal engine for regrowth and scene-cut refills.
+    neural: Option<NeuralProposalModel>,
     /// Overrides the scene-cut detector for the next keyframe.
     #[cfg(test)]
     pub cut_override: Option<bool>,
     /// Detector reading of the latest keyframe.
     #[cfg(test)]
     pub lost_share: f32,
+    /// Adapts one shape at a time instead of in batches.
+    #[cfg(test)]
+    pub sequential_adapt: bool,
+    /// Batches the latest adaptation ran in.
+    #[cfg(test)]
+    pub adapt_levels: usize,
 }
 
 impl VideoPipeline {
@@ -126,12 +155,36 @@ impl VideoPipeline {
             growth_converged: false,
             use_grid: false,
             use_flow: false,
+            optical_flow: None,
+            previous_frame: None,
             grid: None,
+            neural: None,
             #[cfg(test)]
             cut_override: None,
             #[cfg(test)]
             lost_share: 0.0,
+            #[cfg(test)]
+            sequential_adapt: false,
+            #[cfg(test)]
+            adapt_levels: 0,
         }
+    }
+
+    /// Attach or detach a loaded MobPainter neural proposal engine for video
+    /// rebirth, scene-cut refills, and pruning regrowth.
+    pub fn set_neural(&mut self, neural: Option<NeuralProposalModel>) {
+        self.neural = neural;
+    }
+
+    /// Attach or detach NeuFlow optical flow for riding along.
+    pub fn set_optical_flow(&mut self, optical_flow: Option<OpticalFlow>) {
+        self.optical_flow = optical_flow;
+    }
+
+    /// The first keyframe, so the second one can ride along from it.
+    pub fn set_first_keyframe(&mut self, frame: &[u8], size: (u32, u32)) {
+        self.previous_target = Some(Luma::from_rgba(frame, size));
+        self.previous_frame = self.optical_flow.is_some().then(|| frame.to_vec());
     }
 
     /// Record a shape placed by the hill climber during keyframe generation.
@@ -152,13 +205,15 @@ impl VideoPipeline {
     /// Shapes are processed in CHRONOLOGICAL (placement) order, bottom to top.
     /// The canvas is cleared once, then for each shape, in order:
     ///   1. The canvas currently holds every shape BELOW this one (already
-    ///      adapted this frame), exactly the context this shape had when first
-    ///      placed. We never reorder, so an early huge "background" shape is
-    ///      always laid down first and the shapes above it keep their footing.
+    ///      adapted this frame) that it could touch, exactly the context this
+    ///      shape had when first placed. We never reorder, so an early huge
+    ///      "background" shape is always laid down first and the shapes above
+    ///      it keep their footing. Shapes that cannot touch the same pixels
+    ///      adapt together in one GPU batch (`adapt_levels`).
     ///   2. We try the unchanged shape and `mutations_per_shape` small local
     ///      mutations (tiny position/rotation/scale shift), then `ADAPT_ROUNDS`
     ///      - 1 more rounds of ever smaller mutations of the best one. By default the
-    ///      shape's COLOR is preserved — only geometry adapts. If the
+    ///      shape's COLOR is preserved - only geometry adapts. If the
     ///      `video_recolor` setting is on, we also add a recolor-in-place
     ///      candidate and let mutations resample the new frame's colors.
     ///      Every candidate is scored only on the pixels the shapes above it
@@ -173,9 +228,9 @@ impl VideoPipeline {
     ///      (raw delta / footprint area). Improving (<0) and redundant (≈0)
     ///      shapes always live; a shape dies only when even its best low-
     ///      movement spot worsens its own region beyond `scene_change_tolerance`
-    ///      (the target under it changed drastically — a real scene change),
+    ///      (the target under it changed drastically - a real scene change),
     ///      or, unless `fewer_replacements` is on, when it is `worn_out`: it kept
-    ///      less than `WORN_OUT_SHARE` of the improvement it was placed for.
+    ///      less than `WORN_OUT_SHARE` of its improvement at its first adaptation.
     ///   5. On death the shape is REBORN: a brand-new shape is created through
     ///      the FULL evolutionary cycle (batch_size random population →
     ///      num_generations × keep top survival_rate + breed children_per_parent),
@@ -197,7 +252,7 @@ impl VideoPipeline {
         masks: &[super::visibility::AlphaMask],
     ) -> u32 {
         self.frame_index += 1;
-        // The previous keyframe's "dying" set is no longer needed — those
+        // The previous keyframe's "dying" set is no longer needed - those
         // shapes already faded out during the last interpolation segment.
         self.dying.clear();
         // Newborn flags from the previous keyframe are now stale.
@@ -207,18 +262,20 @@ impl VideoPipeline {
 
         self.growth_converged = false;
         self.grid = None;
-        let target = Luma::from_rgba(generator.target_pixels(), gpu.canvas_size);
+        let frame = generator.target_pixels();
+        let target = Luma::from_rgba(frame, gpu.canvas_size);
         let lost = self
             .previous_target
             .as_ref()
             .map_or(0.0, |previous| lost_share(previous, &target));
-        let motion = match &self.previous_target {
+        let motion = match self.previous_target.take() {
             Some(previous) if self.use_flow && lost <= SCENE_CUT_LOST_SHARE => {
-                Some(Motion::between(previous, &target))
+                Some(self.motion(&previous, &target, frame, gpu.canvas_size))
             }
             _ => None,
         };
         self.previous_target = Some(target);
+        self.previous_frame = self.optical_flow.is_some().then(|| frame.to_vec());
         let scene_cut = lost > SCENE_CUT_LOST_SHARE;
         #[cfg(test)]
         let scene_cut = {
@@ -264,187 +321,224 @@ impl VideoPipeline {
             })
             .collect();
         gpu.upload_cover(&super::visibility::cover_map(gpu.canvas_size, masks, &anchors));
-        // Copies that the evaluation scores as `layer` of the cover map.
-        let on_layer = |candidates: &[CandidateParams], layer: f32| -> Vec<CandidateParams> {
-            candidates
-                .iter()
-                .map(|c| {
-                    let mut c = *c;
-                    c.cover_layer = layer;
-                    c
-                })
-                .collect()
-        };
 
         // Clear the canvas once. We rebuild it in chronological order as we
         // decide each shape's fate, so each shape's GPU delta is measured
         // against the correct underlying layers (those placed before it).
         gpu.clear_canvas();
 
-        // IMPORTANT: iterate in placement (chronological) order. `old_shapes`
-        // preserves that order; we never sort. Survivors keep their relative
-        // order so the stacking (and thus the background built by early big
-        // shapes) stays intact across frames.
+        // IMPORTANT: shapes keep their placement (chronological) order; we
+        // never sort, so the stacking (and thus the background built by early
+        // big shapes) stays intact across frames. Shapes whose candidates can
+        // never touch the same pixel adapt in one batch: every shape still
+        // sees exactly the shapes below it that it could touch.
         let old_shapes = std::mem::take(&mut self.shapes);
-        let mut survivors: Vec<PlacedShapeRecord> = Vec::with_capacity(old_shapes.len());
-        let mut dead_count: u32 = 0;
+        let reach: Vec<[i32; 4]> = old_shapes
+            .iter()
+            .zip(&anchors)
+            .map(|(record, anchor)| {
+                adapt_reach(&record.params, anchor, gpu.canvas_size, gpu.shape_resolution, settings)
+            })
+            .collect();
+        let levels = adapt_levels(&reach);
+        #[cfg(test)]
+        let levels = if self.sequential_adapt {
+            (0..old_shapes.len()).map(|index| vec![index]).collect()
+        } else {
+            levels
+        };
+        #[cfg(test)]
+        {
+            self.adapt_levels = levels.len();
+        }
+        // Each shape draws its mutations from its own stream, so the batching
+        // leaves them unchanged.
+        let mut rngs: Vec<SmallRng> = old_shapes
+            .iter()
+            .map(|_| SmallRng::seed_from_u64(self.rng.gen()))
+            .collect();
+        let mut lives: Vec<Option<PlacedShapeRecord>> = vec![None; old_shapes.len()];
 
-        for (index, record) in old_shapes.into_iter().enumerate() {
+        for level in &levels {
             if !gpu.control.checkpoint() {
                 return 0;
             }
-            let current = record.params;
-            let anchor = anchors[index];
-            let layer = (index + 1) as f32;
 
-            // Build the adaptation candidate set:
+            // Build each shape's adaptation candidate set:
             //   [0] (only when `video_recolor` is on) recolor-in-place: same
             //       transform, color resampled from the NEW frame, zero movement
-            //       penalty — lets a shape refresh its colour for free.
+            //       penalty - lets a shape refresh its colour for free.
             //   the shape at its anchor (zero movement penalty), and where it
             //       stood if the motion moved the anchor away.
             //   N small local mutations around the anchor (tiny
             //       move/rotate/scale; color is kept unless `video_recolor` is on).
             //
             // By default a shape KEEPS its original colour for the whole video
-            // and only its geometry adapts — auto recolouring tends to wash detail out.
-            let mut candidates: Vec<CandidateParams> =
-                Vec::with_capacity(mutations_per_shape as usize + 2);
-            if settings.video_recolor && !two_tone(&current) {
-                candidates.push(recolor_in_place(&anchor, generator));
-            }
-            candidates.push(anchor);
-            if anchor.x != current.x || anchor.y != current.y {
-                candidates.push(current);
-            }
-            for _ in 0..mutations_per_shape {
-                candidates.push(self.create_local_mutation(
-                    &anchor,
-                    gpu.canvas_size,
-                    generator,
-                    settings,
-                    1.0,
-                ));
-            }
+            // and only its geometry adapts - auto recolouring tends to wash detail out.
+            let mut tried: Vec<Vec<CandidateParams>> = level
+                .iter()
+                .map(|&index| {
+                    let current = old_shapes[index].params;
+                    let anchor = anchors[index];
+                    let mut candidates: Vec<CandidateParams> =
+                        Vec::with_capacity(mutations_per_shape as usize + 2);
+                    if settings.video_recolor && !two_tone(&current) {
+                        candidates.push(recolor_in_place(&anchor, generator));
+                    }
+                    candidates.push(anchor);
+                    if anchor.x != current.x || anchor.y != current.y {
+                        candidates.push(current);
+                    }
+                    for _ in 0..mutations_per_shape {
+                        candidates.push(Self::create_local_mutation(
+                            &mut rngs[index],
+                            &anchor,
+                            gpu.canvas_size,
+                            generator,
+                            settings,
+                            round_reach(0),
+                        ));
+                    }
+                    candidates
+                })
+                .collect();
+            // Per shape: the best fit so far, its raw delta, and its delta
+            // plus movement penalty.
+            let mut best: Vec<(CandidateParams, f32, f32)> = tried
+                .iter()
+                .map(|candidates| (candidates[0], f32::INFINITY, f32::INFINITY))
+                .collect();
 
-            // Evaluate all candidates on the GPU against the current canvas
-            // (which holds all shapes below this one), on the pixels no shape
-            // above covers. `scores[i]` is the delta
-            // error of adding candidate i: negative = improves, ~0 = redundant,
-            // positive = worsens — all measured in the correct chronological
-            // context.
-            let scores = gpu.evaluate_candidates(&on_layer(&candidates, layer));
-            if !gpu.control.checkpoint() {
-                return 0;
-            }
-
-            // Choose MOVEMENT by (delta + movement penalty). The penalty is
-            // measured from the anchor — where the shape stands, or where the
-            // motion under it carries it — so following the picture (and
-            // recolour-in-place) costs nothing and only a real payoff makes a
-            // shape drift. `prev_params` would charge a shape again for motion
-            // it already made on the previous keyframe.
-            let mut best_idx = 0usize;
-            let mut best_penalized = f32::MAX;
-            for (i, &score) in scores.iter().enumerate().take(candidates.len()) {
-                let penalty = self.movement_penalty(&anchor, &candidates[i], settings);
-                let penalized = score + penalty;
-                if penalized < best_penalized {
-                    best_penalized = penalized;
-                    best_idx = i;
+            for round in 0..ADAPT_ROUNDS {
+                // Further rounds search ever closer around the best fit so far.
+                if round > 0 {
+                    for ((&index, candidates), &(chosen, ..)) in
+                        level.iter().zip(&mut tried).zip(&best)
+                    {
+                        candidates.clear();
+                        candidates.push(chosen);
+                        for _ in 0..mutations_per_shape {
+                            candidates.push(Self::create_local_mutation(
+                                &mut rngs[index],
+                                &chosen,
+                                gpu.canvas_size,
+                                generator,
+                                settings,
+                                round_reach(round),
+                            ));
+                        }
+                    }
                 }
-            }
 
-            let mut chosen = candidates[best_idx];
-            let mut chosen_raw = scores.get(best_idx).copied().unwrap_or(f32::INFINITY);
-
-            // Further rounds search ever closer around the best fit so far.
-            for round in 1..ADAPT_ROUNDS {
-                let reach = 0.5f32.powi(round as i32);
-                let mut refined = vec![chosen];
-                for _ in 0..mutations_per_shape {
-                    refined.push(self.create_local_mutation(
-                        &chosen,
-                        gpu.canvas_size,
-                        generator,
-                        settings,
-                        reach,
-                    ));
-                }
-                let scores = gpu.evaluate_candidates(&on_layer(&refined, layer));
+                // Evaluate all candidates on the GPU against the current canvas
+                // (which holds all shapes below each one), on the pixels no shape
+                // above covers. A score is the delta error of adding the
+                // candidate: negative = improves, ~0 = redundant, positive =
+                // worsens - all measured in the correct chronological context.
+                let batch: Vec<CandidateParams> = level
+                    .iter()
+                    .zip(&tried)
+                    .flat_map(|(&index, candidates)| {
+                        candidates.iter().map(move |candidate| CandidateParams {
+                            cover_layer: (index + 1) as f32,
+                            ..*candidate
+                        })
+                    })
+                    .collect();
+                let scores = gpu.evaluate_candidates(&batch);
                 if !gpu.control.checkpoint() {
                     return 0;
                 }
-                for (candidate, &score) in refined.iter().zip(&scores) {
-                    let penalized = score + self.movement_penalty(&anchor, candidate, settings);
-                    if penalized < best_penalized {
-                        best_penalized = penalized;
-                        chosen = *candidate;
-                        chosen_raw = score;
+
+                // Choose MOVEMENT by (delta + movement penalty). The penalty is
+                // measured from the anchor - where the shape stands, or where the
+                // motion under it carries it - so following the picture (and
+                // recolour-in-place) costs nothing and only a real payoff makes a
+                // shape drift. `prev_params` would charge a shape again for motion
+                // it already made on the previous keyframe.
+                let mut scores = scores.iter();
+                for ((&index, candidates), best) in level.iter().zip(&tried).zip(&mut best) {
+                    for (candidate, &score) in candidates.iter().zip(scores.by_ref()) {
+                        let penalized =
+                            score + self.movement_penalty(&anchors[index], candidate, settings);
+                        if penalized < best.2 {
+                            *best = (*candidate, score, penalized);
+                        }
                     }
                 }
             }
 
-            // LIFE/DEATH — density-preserving.
-            //
-            // Normalise the chosen candidate's raw delta by its footprint area
-            // to get a mean per-pixel delta comparable across huge background
-            // shapes and tiny detail shapes:
-            //
-            //   mean_delta < 0   → shape still improves the frame  → LIVE
-            //   mean_delta ≈ 0   → redundant but harmless          → LIVE
-            //   mean_delta > tol → even its best spot now worsens  → DIE → REBIRTH
-            //
-            // The last case is a real scene change: the target pixels under the
-            // shape changed so much that not even a recolour or a small move can
-            // make it fit. Plain deletion would slowly thin the canvas out and
-            // wash later frames to the background, so the shape dies AND a fresh
-            // shape is born in its place to fill the gap, keeping population/density
-            // constant. The newcomer then adapts over the following frames.
-            let area = footprint_area(&chosen, gpu.canvas_size, gpu.shape_resolution).max(1);
-            let mean_delta = chosen_raw / area as f32;
-            // A shape that lost most of what it was placed for gives its slot
-            // to a fresh one, even if it does no harm.
-            let birth_score = record.birth_score.unwrap_or(chosen_raw);
-            let scene_changed = mean_delta > settings.scene_change_tolerance
-                || (!settings.fewer_replacements && worn_out(birth_score, chosen_raw));
+            for (&index, &(chosen, chosen_raw, _)) in level.iter().zip(&best) {
+                // LIFE/DEATH - density-preserving.
+                //
+                // Normalise the chosen candidate's raw delta by its footprint area
+                // to get a mean per-pixel delta comparable across huge background
+                // shapes and tiny detail shapes:
+                //
+                //   mean_delta < 0   → shape still improves the frame  → LIVE
+                //   mean_delta ≈ 0   → redundant but harmless          → LIVE
+                //   mean_delta > tol → even its best spot now worsens  → DIE → REBIRTH
+                //
+                // The last case is a real scene change: the target pixels under the
+                // shape changed so much that not even a recolour or a small move can
+                // make it fit. Plain deletion would slowly thin the canvas out and
+                // wash later frames to the background, so the shape dies AND a fresh
+                // shape is born in its place to fill the gap, keeping population/density
+                // constant. The newcomer then adapts over the following frames.
+                let record = &old_shapes[index];
+                let area = footprint_area(&chosen, gpu.canvas_size, gpu.shape_resolution).max(1);
+                let mean_delta = chosen_raw / area as f32;
+                // A shape that lost most of what it was placed for gives its slot
+                // to a fresh one, even if it does no harm.
+                let birth_score = record.birth_score.unwrap_or(chosen_raw);
+                let scene_changed = mean_delta > settings.scene_change_tolerance
+                    || (!settings.fewer_replacements && worn_out(birth_score, chosen_raw));
 
-            if !scene_changed {
-                // Shape lives — composite immediately so the next (higher)
-                // shape is evaluated against the up-to-date canvas.
-                gpu.composite_shape(&chosen);
+                if !scene_changed {
+                    // Shape lives - composite it so the shapes above it are
+                    // evaluated against the up-to-date canvas.
+                    gpu.composite_shape(&chosen);
+                    lives[index] = Some(PlacedShapeRecord {
+                        id: record.id,
+                        params: chosen,
+                        prev_params: record.params, // remember where we were last keyframe
+                        just_born: false,
+                        birth_score: Some(birth_score),
+                    });
+                }
+            }
+        }
 
-                survivors.push(PlacedShapeRecord {
-                    id: record.id,
-                    params: chosen,
-                    prev_params: current, // remember where we were last keyframe
-                    just_born: false,
-                    birth_score: Some(birth_score),
-                });
-            } else {
-                // Scene changed under this shape — it can no longer match the
-                // target here. It fades out during interpolation and a freshly
-                // EVOLVED shape is born to replace it in pass 2 below (so we
-                // keep evaluating remaining shapes against a stable canvas
-                // first, then refill all gaps against the finished survivor
-                // canvas).
-                self.dying.push(DyingShape {
-                    id: record.id,
-                    params: current,
-                });
-                dead_count += 1;
+        let mut survivors: Vec<PlacedShapeRecord> = Vec::with_capacity(old_shapes.len());
+        let mut dead_count: u32 = 0;
+        for (record, life) in old_shapes.iter().zip(lives) {
+            match life {
+                Some(survivor) => survivors.push(survivor),
+                None => {
+                    // Scene changed under this shape - it can no longer match the
+                    // target here. It fades out during interpolation and a freshly
+                    // EVOLVED shape is born to replace it in pass 2 below (so we
+                    // keep evaluating remaining shapes against a stable canvas
+                    // first, then refill all gaps against the finished survivor
+                    // canvas).
+                    self.dying.push(DyingShape {
+                        id: record.id,
+                        params: record.params,
+                    });
+                    dead_count += 1;
+                }
             }
         }
 
         self.shapes = survivors;
 
-        // REBIRTH (pass 2) — replace every dead shape with a brand-new shape
+        // REBIRTH (pass 2) - replace every dead shape with a brand-new shape
         // that goes through the FULL evolutionary cycle, exactly like a shape
         // placed on the first frame: a `batch_size` random population, then
         // `num_generations` rounds of (keep top `survival_rate` → breed
         // `children_per_parent` mutated children). The evolution naturally
-        // gravitates to the highest-error regions — i.e. the gaps the dead
-        // shapes left — so density/detail is rebuilt instead of decaying.
+        // gravitates to the highest-error regions - i.e. the gaps the dead
+        // shapes left - so density/detail is rebuilt instead of decaying.
         //
         // Each winner is composited immediately so the next rebirth sees an
         // up-to-date canvas and targets the next-worst gap.
@@ -465,7 +559,7 @@ impl VideoPipeline {
             // it must bring its region within `scene_change_tolerance`. (With a
             // negative tolerance this means it must strictly improve.) If even
             // the best evolved shape can't clear the bar, the canvas is already
-            // good everywhere and further attempts won't help — stop early.
+            // good everywhere and further attempts won't help - stop early.
             let area = footprint_area(&reborn, gpu.canvas_size, gpu.shape_resolution).max(1);
             let mean_delta = score / area as f32;
             if mean_delta <= settings.scene_change_tolerance {
@@ -477,7 +571,7 @@ impl VideoPipeline {
                     params: reborn,
                     prev_params: reborn, // newborn: no motion, fade-in only
                     just_born: true,
-                    birth_score: Some(score),
+                    birth_score: None,
                 });
             } else {
                 break;
@@ -509,7 +603,7 @@ impl VideoPipeline {
     ///   * otherwise every evolved shape is added until the population reaches
     ///     `max_shapes`.
     /// A run of `max_rejections` consecutive non-improving candidates stops the
-    /// growth early for this frame, mirroring the climber's convergence test —
+    /// growth early for this frame, mirroring the climber's convergence test -
     /// so an still-mostly-empty frame adds little or nothing, and a busy frame
     /// fills right up to `max_shapes`.
     ///
@@ -549,6 +643,8 @@ impl VideoPipeline {
             // on, the candidate must actually improve the frame; otherwise we
             // keep filling toward max_shapes unconditionally.
             let before = added;
+            // Every MobPainter island's winner is a candidate of its own.
+            let attempts = if self.neural.is_some() { found.len().max(1) as u32 } else { 1 };
             for (candidate, score) in found {
                 if settings.use_min_improvement && score >= settings.min_improvement {
                     break;
@@ -561,7 +657,7 @@ impl VideoPipeline {
                     params: candidate,
                     prev_params: candidate, // newborn: no motion, fade-in only
                     just_born: true,
-                    birth_score: Some(score),
+                    birth_score: None,
                 });
                 added += 1;
             }
@@ -572,7 +668,7 @@ impl VideoPipeline {
                 );
                 consecutive_rejections = 0;
             } else {
-                consecutive_rejections += 1;
+                consecutive_rejections += attempts;
             }
             gpu.control.rejections.store(
                 u64::from(consecutive_rejections),
@@ -625,18 +721,28 @@ impl VideoPipeline {
         settings: &Settings,
         wanted: u32,
     ) -> Vec<(CandidateParams, f32)> {
-        let limit = SHAPES_PER_SEARCH.min(wanted as usize);
         self.limit_dyed(generator);
-        let mut found = evolve_candidates(gpu, generator, settings, &mut self.rng, limit);
-        if let Some(best) = found.first().map(|winner| winner.1) {
-            found.retain(|(_, score)| *score == best || *score <= RUNNER_UP_SHARE * best);
-        }
+        let mut found = match self.neural.as_mut() {
+            // Islands evolve apart, so a runner-up is as refined as the winner.
+            Some(neural) => {
+                let limit = neural.config().max_strokes.min(wanted as usize);
+                evolve_neural_candidates(gpu, generator, settings, &mut self.rng, neural, limit, &[])
+            }
+            None => {
+                let limit = SHAPES_PER_SEARCH.min(wanted as usize);
+                let mut found = evolve_candidates(gpu, generator, settings, &mut self.rng, limit);
+                if let Some(best) = found.first().map(|winner| winner.1) {
+                    found.retain(|(_, score)| *score == best || *score <= RUNNER_UP_SHARE * best);
+                }
+                found
+            }
+        };
         generator.keep_dyed_within_limit(&mut found);
         found
     }
 
-    /// Drop shapes whose visible footprint is empty — fully covered by later
-    /// shapes — and evolve replacements into the freed slots, repeating until
+    /// Drop shapes whose visible footprint is empty - fully covered by later
+    /// shapes - and evolve replacements into the freed slots, repeating until
     /// nothing is hidden or we hit `max_passes`. Called after each completed
     /// keyframe when `efficient_figure_usage` is on. For Minecraft/scene
     /// export a hidden mob is pure overhead at playback time.
@@ -688,7 +794,7 @@ impl VideoPipeline {
             // keyframe rebirth does.
             let added = self.grow_population(gpu, generator, settings);
             if added == 0 {
-                // Nothing new can be placed — further passes won't help.
+                // Nothing new can be placed - further passes won't help.
                 break;
             }
         }
@@ -749,36 +855,36 @@ impl VideoPipeline {
     /// Create a small local mutation of a shape.
     /// Changes are intentionally small to maintain temporal coherence.
     fn create_local_mutation(
-        &mut self,
+        rng: &mut impl Rng,
         parent: &CandidateParams,
         canvas_size: (u32, u32),
-        generator: &mut CandidateGenerator,
+        generator: &CandidateGenerator,
         settings: &Settings,
         reach: f32,
     ) -> CandidateParams {
         let (cw, ch) = canvas_size;
 
-        // Position: very small shift (±3% of canvas — keeps shapes local)
-        let dx = self.rng.gen_range(-(cw as f32 * 0.03)..=(cw as f32 * 0.03)) * reach;
-        let dy = self.rng.gen_range(-(ch as f32 * 0.03)..=(ch as f32 * 0.03)) * reach;
+        // Position: very small shift (keeps shapes local)
+        let dx = rng.gen_range(-(cw as f32 * SHIFT)..=(cw as f32 * SHIFT)) * reach;
+        let dy = rng.gen_range(-(ch as f32 * SHIFT)..=(ch as f32 * SHIFT)) * reach;
         let new_x = (parent.x + dx).clamp(0.0, (cw - 1) as f32);
         let new_y = (parent.y + dy).clamp(0.0, (ch - 1) as f32);
 
-        // Rotation: tiny change (±0.15 radians ≈ ±8.5 degrees)
+        // Rotation: tiny change
         let new_rotation = if settings.evolve_rotation {
-            let dr = self.rng.gen_range(-0.15_f32..=0.15) * reach;
+            let dr = rng.gen_range(-TURN..=TURN) * reach;
             (parent.rotation + dr).rem_euclid(std::f32::consts::TAU)
         } else {
             0.0
         };
 
-        // Scale: very small change (±10%) on the X axis.
-        let scale_factor = 1.0 + self.rng.gen_range(-0.1_f32..=0.1) * reach;
+        // Scale: very small change on the X axis.
+        let scale_factor = 1.0 + rng.gen_range(-RESCALE..=RESCALE) * reach;
         let new_scale = (parent.scale * scale_factor).clamp(settings.scale_min, settings.scale_max);
         // Y axis: mutated independently when non-uniform scaling is enabled so a
         // shape can gently stretch/squash across frames; otherwise it tracks X.
         let new_scale_y = if settings.evolve_non_uniform_scale {
-            let scale_factor_y = self.rng.gen_range(0.9_f32..=1.1);
+            let scale_factor_y = rng.gen_range((1.0 - RESCALE)..=(1.0 + RESCALE));
             (parent.scale_y * scale_factor_y).clamp(settings.scale_min, settings.scale_max)
         } else {
             new_scale
@@ -786,14 +892,14 @@ impl VideoPipeline {
 
         // Alpha: tiny change (±0.05) or fixed if evolve_opacity is off
         let new_alpha = if settings.evolve_opacity {
-            let da = self.rng.gen_range(-0.05_f32..=0.05);
+            let da = rng.gen_range(-0.05_f32..=0.05);
             (parent.alpha + da).clamp(0.1, 1.0)
         } else {
             1.0
         };
 
         // Color: by default a shape KEEPS its original color across the whole
-        // video — only its geometry (position/rotation/scale) adapts. Auto
+        // video - only its geometry (position/rotation/scale) adapts. Auto
         // recoloring to the new frame is opt-in via `video_recolor`, since it
         // tends to wash detail out to flat colours.
         let (r, g, b) = if settings.video_recolor && !two_tone(parent) {
@@ -806,20 +912,20 @@ impl VideoPipeline {
         // toggle on, so the palette can drift to track the new frame; otherwise
         // the parent's neutral value is preserved.
         let new_hue_shift = if settings.evolve_hue {
-            let dh = self.rng.gen_range(-0.02_f32..=0.02);
+            let dh = rng.gen_range(-0.02_f32..=0.02);
             (parent.hue_shift + dh).rem_euclid(1.0)
         } else {
             parent.hue_shift
         };
         let new_saturation_scale = if settings.evolve_saturation {
-            let sf = self.rng.gen_range(0.95_f32..=1.05);
+            let sf = rng.gen_range(0.95_f32..=1.05);
             (parent.saturation_scale * sf).clamp(0.0, 2.0)
         } else {
             parent.saturation_scale
         };
 
         let new_brightness_scale = if settings.evolve_brightness {
-            let bf = self.rng.gen_range(0.95_f32..=1.05);
+            let bf = rng.gen_range(0.95_f32..=1.05);
             (parent.brightness_scale * bf).clamp(0.2, 2.0)
         } else {
             parent.brightness_scale
@@ -848,6 +954,18 @@ impl VideoPipeline {
     /// Calculate movement penalty based on how far a shape moved from its previous position.
     /// Uses both position distance AND scale/rotation change.
     /// Higher penalty = shape moved too much = discouraged.
+    /// Motion from the previous keyframe to `frame`: NeuFlow when it is
+    /// loaded, block matching otherwise or when it fails.
+    fn motion(&mut self, previous: &Luma, target: &Luma, frame: &[u8], size: (u32, u32)) -> Motion {
+        if let (Some(optical_flow), Some(previous_frame)) = (self.optical_flow.as_mut(), self.previous_frame.as_ref()) {
+            match optical_flow.forward(previous_frame, frame, size) {
+                Ok(flow) => return Motion::dense(size, &flow),
+                Err(error) => log::warn!("Optical flow failed, using block matching: {error}"),
+            }
+        }
+        Motion::between(previous, target)
+    }
+
     fn movement_penalty(
         &self,
         prev: &CandidateParams,
@@ -893,6 +1011,68 @@ pub fn recolor_in_place(
 ) -> CandidateParams {
     let (r, g, b) = generator.sample_color_at(shape.x as u32, shape.y as u32);
     CandidateParams { r, g, b, ..*shape }
+}
+
+/// Canvas pixels, as `[x0, y0, x1, y1)`, that any candidate
+/// `adapt_to_new_frame` tries for a shape standing at `current` and carried to
+/// `anchor` can touch, or that the chosen one paints.
+fn adapt_reach(
+    current: &CandidateParams,
+    anchor: &CandidateParams,
+    canvas_size: (u32, u32),
+    shape_resolution: u32,
+    settings: &Settings,
+) -> [i32; 4] {
+    let (w, h) = (canvas_size.0 as f32, canvas_size.1 as f32);
+    let reach: f32 = (0..ADAPT_ROUNDS).map(round_reach).sum();
+    let grow: f32 = (0..ADAPT_ROUNDS).map(|round| 1.0 + RESCALE * round_reach(round)).product();
+    // Clamping to `scale_min` can lift a mutation above its parent's scale.
+    let scale_x = current.scale.max(settings.scale_min) * grow;
+    let scale_y = if settings.evolve_non_uniform_scale {
+        current.scale_y.max(settings.scale_min) * (1.0 + RESCALE).powi(ADAPT_ROUNDS as i32)
+    } else {
+        current.scale_y.max(scale_x)
+    };
+    // Any turn keeps a shape within its circumscribed circle; the slack covers
+    // rounding here and in the GPU's trigonometry.
+    let extent = 0.5 * shape_resolution as f32 * scale_x.hypot(scale_y) * 1.001 + 2.0;
+    let (span_x, span_y) = (SHIFT * w * reach + extent, SHIFT * h * reach + extent);
+    // Mutations clamp centers onto the canvas, which can pull them past a shift.
+    let x0 = current.x.min(anchor.x).min(w - 1.0) - span_x;
+    let y0 = current.y.min(anchor.y).min(h - 1.0) - span_y;
+    let x1 = current.x.max(anchor.x).max(0.0) + span_x;
+    let y1 = current.y.max(anchor.y).max(0.0) + span_y;
+    [
+        x0.floor().max(0.0) as i32,
+        y0.floor().max(0.0) as i32,
+        x1.ceil().min(w) as i32,
+        y1.ceil().min(h) as i32,
+    ]
+}
+
+/// Batches of shapes that can adapt together, in order. A shape goes right after
+/// the last batch holding an earlier shape whose reach overlaps its own, so
+/// shapes of a batch never touch the same pixels and every shape below one that
+/// could has settled in an earlier batch.
+fn adapt_levels(reach: &[[i32; 4]]) -> Vec<Vec<usize>> {
+    let overlap = |a: &[i32; 4], b: &[i32; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+    let mut level_of: Vec<usize> = Vec::with_capacity(reach.len());
+    let mut levels: Vec<Vec<usize>> = Vec::new();
+    for (index, own) in reach.iter().enumerate() {
+        let level = reach[..index]
+            .iter()
+            .zip(&level_of)
+            .filter(|(other, _)| overlap(other, own))
+            .map(|(_, &level)| level + 1)
+            .max()
+            .unwrap_or(0);
+        level_of.push(level);
+        if level == levels.len() {
+            levels.push(Vec::new());
+        }
+        levels[level].push(index);
+    }
+    levels
 }
 
 /// Estimate the on-canvas footprint of a shape in pixels: the area of the
@@ -1097,6 +1277,209 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires GPU; batched adaptation matches adapting one shape at a time"]
+    fn batched_adaptation_matches_sequential() {
+        let (w, h) = (128u32, 96u32);
+        let frame = |shift: f32| -> Vec<u8> {
+            (0..w * h)
+                .flat_map(|p| {
+                    let (x, y) = ((p % w) as f32 - shift, (p / w) as f32);
+                    let v = (128.0 + 100.0 * (x / 7.0).sin() * (y / 9.0).cos()) as u8;
+                    [v, 255 - v, (2 * p % 256) as u8, 255]
+                })
+                .collect()
+        };
+        let settings = Settings {
+            shape_resolution: 16,
+            max_texture_size: w,
+            scale_min: 0.3,
+            scale_max: 1.2,
+            max_shapes: 60,
+            use_min_improvement: false,
+            // Nothing dies, so no search draws from the unseeded generator.
+            scene_change_tolerance: f32::MAX,
+            fewer_replacements: true,
+            ..Settings::default()
+        };
+        let square = crate::types::ShapeLayer { pixels: vec![255; 16 * 16 * 4] };
+        let masks = super::super::visibility::build_masks(std::slice::from_ref(&square), 16);
+        let gpu = GpuContext::new(&frame(0.0), (w, h), &[square], &settings).unwrap();
+        let mut generator = CandidateGenerator::new(settings.clone(), frame(0.0), (w, h));
+        let mut climber = super::super::HillClimber::new();
+        let mut placed = Vec::new();
+        while let crate::types::StepResult::Accepted(shape) =
+            climber.step(&gpu, &mut generator, &settings)
+        {
+            placed.push(shape);
+        }
+        assert_eq!(placed.len(), 60);
+
+        let show = |pixels: &[u8]| {
+            gpu.queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &gpu.target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixels,
+                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        };
+        let run = |sequential: bool| {
+            let mut pipeline = VideoPipeline::new();
+            pipeline.use_flow = true;
+            pipeline.sequential_adapt = sequential;
+            pipeline.rng = SmallRng::seed_from_u64(11);
+            for &shape in &placed {
+                pipeline.record_placed_shape(shape);
+            }
+            let mut levels = Vec::new();
+            for shift in [0.0, 5.0, 9.0] {
+                show(&frame(shift));
+                let mut generator = CandidateGenerator::new(settings.clone(), frame(shift), (w, h));
+                pipeline.adapt_to_new_frame(&gpu, &mut generator, &settings, &masks);
+                levels.push(pipeline.adapt_levels);
+            }
+            (pipeline.shapes, levels)
+        };
+
+        let (one_by_one, sequential_levels) = run(true);
+        let (batched, batched_levels) = run(false);
+        assert_eq!(sequential_levels, vec![60; 3]);
+        assert!(
+            batched_levels.iter().all(|&levels| levels > 1 && levels < 55),
+            "{batched_levels:?} batches"
+        );
+        assert!(one_by_one.iter().filter(|s| s.params.x != s.prev_params.x).count() > 10);
+        assert_eq!(one_by_one.len(), batched.len());
+        for (a, b) in one_by_one.iter().zip(&batched) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(bytemuck::bytes_of(&a.params), bytemuck::bytes_of(&b.params), "shape {}", a.id);
+            assert_eq!(a.birth_score.map(f32::to_bits), b.birth_score.map(f32::to_bits));
+        }
+    }
+
+    /// Draws every value at the top or the bottom of its range.
+    struct Extreme(u64);
+
+    impl rand::RngCore for Extreme {
+        fn next_u32(&mut self) -> u32 {
+            self.0 as u32
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.0
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.fill(self.0 as u8);
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn adapt_reach_covers_every_candidate() {
+        let (w, h) = (200u32, 120u32);
+        let resolution = 32;
+        let pixels = vec![128u8; (w * h * 4) as usize];
+        let mut rng = SmallRng::seed_from_u64(3);
+        // What the GPU evaluates for a candidate, as `[x0, y0, x1, y1)`.
+        let evaluated = |c: &CandidateParams| {
+            let (hx, hy) = (c.scale * resolution as f32 * 0.5, c.scale_y * resolution as f32 * 0.5);
+            let (sin, cos) = c.rotation.sin_cos();
+            let (ex, ey) = (hx * cos.abs() + hy * sin.abs(), hx * sin.abs() + hy * cos.abs());
+            [
+                ((c.x - ex).floor() as i32).max(0),
+                ((c.y - ey).floor() as i32).max(0),
+                ((c.x + ex).ceil() as i32).min(w as i32),
+                ((c.y + ey).ceil() as i32).min(h as i32),
+            ]
+        };
+        for (evolve_rotation, evolve_non_uniform_scale) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let settings = Settings {
+                evolve_rotation,
+                evolve_non_uniform_scale,
+                scale_min: 0.2,
+                scale_max: 4.0,
+                ..Settings::default()
+            };
+            let generator = CandidateGenerator::new(settings.clone(), pixels.clone(), (w, h));
+            for _ in 0..400 {
+                let mut current = p(
+                    rng.gen_range(-5.0..w as f32 + 5.0),
+                    rng.gen_range(-5.0..h as f32 + 5.0),
+                    rng.gen_range(0.0..std::f32::consts::TAU),
+                    rng.gen_range(0.05..3.0),
+                    1.0,
+                );
+                if evolve_non_uniform_scale {
+                    current.scale_y = rng.gen_range(0.05..3.0);
+                }
+                let anchor = CandidateParams {
+                    x: (current.x + rng.gen_range(-15.0..15.0)).clamp(0.0, w as f32 - 1.0),
+                    y: (current.y + rng.gen_range(-15.0..15.0)).clamp(0.0, h as f32 - 1.0),
+                    ..current
+                };
+                let reach = adapt_reach(&current, &anchor, (w, h), resolution, &settings);
+                let covered = |c: &CandidateParams| {
+                    let [x0, y0, x1, y1] = evaluated(c);
+                    x0 >= x1
+                        || y0 >= y1
+                        || (x0 >= reach[0] && y0 >= reach[1] && x1 <= reach[2] && y1 <= reach[3])
+                };
+                assert!(covered(&current) && covered(&anchor));
+                let mut sources: Vec<Box<dyn rand::RngCore>> =
+                    vec![Box::new(Extreme(u64::MAX)), Box::new(Extreme(0))];
+                sources.extend((0..4).map(|_| {
+                    Box::new(SmallRng::seed_from_u64(rng.gen())) as Box<dyn rand::RngCore>
+                }));
+                for draws in &mut sources {
+                    // Round 0 keeps the shape where it stands or where it rides
+                    // to, or moves it; every later round moves it again.
+                    for kept in [None, Some(anchor), Some(current)] {
+                        let mut chosen = anchor;
+                        for round in 0..ADAPT_ROUNDS {
+                            let mutated = VideoPipeline::create_local_mutation(
+                                draws,
+                                &chosen,
+                                (w, h),
+                                &generator,
+                                &settings,
+                                round_reach(round),
+                            );
+                            assert!(covered(&mutated), "{mutated:?} escapes {reach:?} from {current:?}");
+                            chosen = match kept {
+                                Some(kept) if round == 0 => kept,
+                                _ => mutated,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adapt_levels_batch_shapes_that_cannot_touch() {
+        let reach = [
+            [0, 0, 10, 10],
+            [20, 0, 30, 10],
+            [5, 5, 25, 15],
+            [40, 0, 50, 10],
+            [8, 0, 12, 4],
+            [10, 3, 11, 6],
+            // Shares only edges with shapes 1 and 3.
+            [30, 0, 40, 10],
+        ];
+        assert_eq!(adapt_levels(&reach), vec![vec![0, 1, 3, 6], vec![2, 4], vec![5]]);
+    }
+
     fn p(x: f32, y: f32, rot: f32, scale: f32, alpha: f32) -> CandidateParams {
         CandidateParams {
             shape_index: 0,
@@ -1141,7 +1524,7 @@ mod tests {
 
     #[test]
     fn lerp_rotation_short_arc() {
-        // From 0.1 rad to (TAU - 0.1) rad — short arc goes the "negative"
+        // From 0.1 rad to (TAU - 0.1) rad - short arc goes the "negative"
         // direction (~0.2 rad), not ~6.08 rad.
         let a = p(0.0, 0.0, 0.1, 1.0, 1.0);
         let b_rot = std::f32::consts::TAU - 0.1;
@@ -1209,13 +1592,19 @@ mod tests {
             evolve_rotation: false,
             ..Settings::default()
         };
-        let mut generator =
+        let generator =
             CandidateGenerator::new(settings.clone(), vec![180; 64 * 64 * 4], (64, 64));
         let mut parent = p(20.0, 20.0, 1.5, 1.0, 1.0);
-        let mut pipeline = VideoPipeline::new();
+        let mut rng = SmallRng::seed_from_u64(0);
         for _ in 0..300 {
-            parent =
-                pipeline.create_local_mutation(&parent, (64, 64), &mut generator, &settings, 1.0);
+            parent = VideoPipeline::create_local_mutation(
+                &mut rng,
+                &parent,
+                (64, 64),
+                &generator,
+                &settings,
+                1.0,
+            );
             assert_eq!(parent.rotation, 0.0);
         }
     }

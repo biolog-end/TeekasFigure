@@ -56,13 +56,39 @@ pub(crate) fn read_importance(path: &std::path::Path, size: (u32, u32)) -> Optio
     Some(std::sync::Arc::new(weights))
 }
 
-pub(crate) fn errors(canvas: &[u8], target: &[u8], luma_weight: f32) -> (f64, f64) {
+/// OKLab of an 8-bit sRGB color.
+pub(crate) fn oklab(rgb: [u8; 3]) -> [f64; 3] {
+    let lin = rgb.map(|c| {
+        let c = f64::from(c) / 255.0;
+        if c > 0.04045 { ((c + 0.055) / 1.055).powf(2.4) } else { c / 12.92 }
+    });
+    let mix = |m: [f64; 3], v: [f64; 3]| m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
+    let root = [
+        [0.4122214708, 0.5363325363, 0.0514459929],
+        [0.2119034982, 0.6806995451, 0.1073969566],
+        [0.0883024619, 0.2817188376, 0.6299787005],
+    ]
+    .map(|m| mix(m, lin).cbrt());
+    [
+        [0.2104542553, 0.7936177850, -0.0040720468],
+        [1.9779984951, -2.4285922050, 0.4505937099],
+        [0.0259040371, 0.7827717662, -0.8086757660],
+    ]
+    .map(|m| mix(m, root))
+}
+
+pub(crate) fn errors(canvas: &[u8], target: &[u8], luma_weight: f32, oklab_scoring: bool) -> (f64, f64) {
     let (mut rgb, mut weighted) = (0.0_f64, 0.0_f64);
     for (c, t) in canvas.chunks_exact(4).zip(target.chunks_exact(4)) {
         let d = [0, 1, 2].map(|i| (f64::from(c[i]) - f64::from(t[i])) / 255.0);
         let plain = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         rgb += plain;
-        weighted += if luma_weight <= 0.0 {
+        weighted += if oklab_scoring {
+            let (a, b) = (oklab([c[0], c[1], c[2]]), oklab([t[0], t[1], t[2]]));
+            let d = [0, 1, 2].map(|i| a[i] - b[i]);
+            let w = f64::from(luma_weight);
+            6.0 * (w * d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / (w + 2.0)
+        } else if luma_weight <= 0.0 {
             plain
         } else {
             let w = f64::from(luma_weight);
@@ -98,6 +124,7 @@ fn bench_image() {
     let time_limit: f64 = env_or("BENCH_SECONDS", f64::INFINITY);
     let tag: String = env_or("BENCH_TAG", String::new());
     let hybrid_seeds: usize = env_or("HYBRID_SEEDS", 2000);
+    let trace = env_or("BENCH_TRACE", 1u32) == 1;
 
     let settings = Settings::load_or_create(&base.join("settings.toml")).unwrap();
     let settings = Settings {
@@ -107,11 +134,7 @@ fn bench_image() {
         children_per_parent: env_or("SEARCH_CHILDREN", settings.children_per_parent),
         ..settings
     };
-    let luma_weight = if settings.perceptual_scoring {
-        settings.luma_weight
-    } else {
-        0.0
-    };
+    let luma_weight = settings.scoring_luma_weight();
     let image = image::open(&target_path).unwrap();
     let image = if image.width() > settings.max_texture_size
         || image.height() > settings.max_texture_size
@@ -176,7 +199,7 @@ fn bench_image() {
         }
         let started = Instant::now();
         let mut method = match method_name {
-            "evolution" | "solved" | "prior" => {
+            "evolution" | "solved" | "prior" | "neural" => {
                 let mut generator = CandidateGenerator::new(settings.clone(), target.clone(), size);
                 generator.set_variants(variants.clone());
                 generator.set_importance(importance.clone());
@@ -191,7 +214,43 @@ fn bench_image() {
                         ),
                     )));
                 }
-                Method::Evolution(HillClimber::new(), generator)
+                let mut climber = HillClimber::new();
+                if method_name == "neural" {
+                    let runtime_dir = std::env::var("BENCH_MODELS")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| base.join("models"));
+                    let models_dir = std::env::var("MOBPAINTER_ONNX_DIR")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| runtime_dir.clone());
+                    let def_ncfg = crate::algorithm::NeuralProposalConfig::default();
+                    let ncfg = crate::algorithm::NeuralProposalConfig {
+                        top_k_peaks: env_or("NEURAL_PEAKS", def_ncfg.top_k_peaks),
+                        brushes_per_peak: env_or("NEURAL_BRUSHES", def_ncfg.brushes_per_peak),
+                        refine_generations: env_or("NEURAL_GENS", def_ncfg.refine_generations),
+                        random_tail: env_or("NEURAL_RANDOM", def_ncfg.random_tail),
+                        refine_survivors: env_or("NEURAL_SURVIVORS", def_ncfg.refine_survivors),
+                        refine_children_per_parent: env_or(
+                            "NEURAL_CHILDREN",
+                            def_ncfg.refine_children_per_parent,
+                        ),
+                        prefer_oklab: settings.oklab_scoring,
+                        max_strokes: env_or("NEURAL_STROKES", def_ncfg.max_strokes),
+                        island_share: env_or("NEURAL_ISLAND_SHARE", def_ncfg.island_share),
+                        refine_step_scale: env_or("NEURAL_STEP", def_ncfg.refine_step_scale),
+                        ..def_ncfg
+                    };
+                    let neural = crate::algorithm::NeuralProposalModel::load(
+                        &runtime_dir,
+                        &models_dir,
+                        size,
+                        &shapes,
+                        settings.shape_resolution,
+                        ncfg,
+                    )
+                    .expect("load MobPainter ONNX models for `neural` benchmark");
+                    climber.set_neural(Some(neural));
+                }
+                Method::Evolution(climber, generator)
             }
             "grid" | "hybrid" => {
                 let config = GridConfig {
@@ -220,6 +279,7 @@ fn bench_image() {
             other => panic!("unknown method {other}"),
         };
         let mut solver_seconds = started.elapsed().as_secs_f64();
+        eprintln!("  setup {solver_seconds:.2}s");
 
         let name = format!("{method_name}{tag}");
         let mut csv = std::fs::File::create(out.join(format!("{name}.csv"))).unwrap();
@@ -256,19 +316,22 @@ fn bench_image() {
                 StepResult::Completed => break,
                 StepResult::Error(message) => panic!("{message}"),
             }
-            let canvas = crate::io::output::read_canvas_image(&gpu).unwrap();
-            last = errors(canvas.as_raw(), &target, luma_weight);
-            writeln!(csv, "{solver_seconds:.3},{shapes_placed},{:.4},{:.4}", last.0, last.1).unwrap();
-            if SNAPSHOTS.contains(&shapes_placed) {
-                canvas
-                    .save(out.join(format!("{name}_{shapes_placed:04}.png")))
-                    .unwrap();
+            // Scoring the canvas on the CPU idles the GPU, which then drops
+            // its clocks; BENCH_TRACE=0 scores only the snapshots.
+            if trace || SNAPSHOTS.contains(&shapes_placed) {
+                let canvas = crate::io::output::read_canvas_image(&gpu).unwrap();
+                last = errors(canvas.as_raw(), &target, luma_weight, settings.oklab_scoring);
+                writeln!(csv, "{solver_seconds:.3},{shapes_placed},{:.4},{:.4}", last.0, last.1).unwrap();
+                if SNAPSHOTS.contains(&shapes_placed) {
+                    canvas
+                        .save(out.join(format!("{name}_{shapes_placed:04}.png")))
+                        .unwrap();
+                }
             }
         }
-        crate::io::output::read_canvas_image(&gpu)
-            .unwrap()
-            .save(out.join(format!("{name}_final.png")))
-            .unwrap();
+        let canvas = crate::io::output::read_canvas_image(&gpu).unwrap();
+        last = errors(canvas.as_raw(), &target, luma_weight, settings.oklab_scoring);
+        canvas.save(out.join(format!("{name}_final.png"))).unwrap();
         eprintln!(
             "  {name:9}: {shapes_placed:4} shapes in {solver_seconds:7.1}s | rgb rmse {:.2} weighted {:.2}",
             last.0, last.1
@@ -432,7 +495,7 @@ fn bench_realized_gain() {
     use crate::algorithm::hill_climber::evolve_candidates;
     let base = PathBuf::from(std::env::var("BENCH_BASE").expect("set BENCH_BASE"));
     let settings = Settings::load_or_create(&base.join("settings.toml")).unwrap();
-    let luma_weight = if settings.perceptual_scoring { settings.luma_weight } else { 0.0 };
+    let luma_weight = settings.scoring_luma_weight();
     let image = image::open(std::env::var("BENCH_TARGET").expect("set BENCH_TARGET")).unwrap();
     let image = image.resize(
         settings.max_texture_size,
@@ -455,7 +518,7 @@ fn bench_realized_gain() {
     // Sum of color_error over the canvas, in the units of a candidate score.
     let total_error = |gpu: &GpuContext| {
         let canvas = crate::io::output::read_canvas_image(gpu).unwrap();
-        let (_, weighted) = errors(canvas.as_raw(), &target, luma_weight);
+        let (_, weighted) = errors(canvas.as_raw(), &target, luma_weight, settings.oklab_scoring);
         (weighted / 255.0).powi(2) * 3.0 * f64::from(size.0 * size.1)
     };
     let steps: u32 = env_or("BENCH_STEPS", 120);

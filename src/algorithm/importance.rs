@@ -122,15 +122,34 @@ fn text(error: impl std::fmt::Display) -> String {
 
 /// ONNX Runtime and DirectML ship next to the models.
 fn session(dir: &Path, model: &str, sizes: &[(&str, usize)]) -> Result<Session, String> {
+    ort_session(dir, &dir.join(model), sizes)
+}
+
+/// Load any ONNX model using the shared DirectML/ONNX Runtime environment from `runtime_dir`.
+pub(crate) fn ort_session(
+    runtime_dir: &Path,
+    model_path: &Path,
+    sizes: &[(&str, usize)],
+) -> Result<Session, String> {
     static ENVIRONMENT: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
     let environment = ENVIRONMENT
         .get_or_init(|| {
+            let abs_dir = if runtime_dir.is_absolute() {
+                runtime_dir.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(runtime_dir))
+                    .unwrap_or_else(|_| runtime_dir.to_path_buf())
+            };
             // Without it ONNX Runtime may pick up an older DirectML from System32.
-            let _ = ort::util::preload_dylib(dir.join("DirectML.dll"));
-            ort::init_from(dir.join("onnxruntime.dll")).map_err(text)?.with_name("importance").build().map_err(text)
+            let _ = ort::util::preload_dylib(abs_dir.join("DirectML.dll"));
+            ort::init_from(abs_dir.join("onnxruntime.dll"))
+                .map_err(text)?
+                .with_name("teekas_ort")
+                .build()
+                .map_err(text)
         })
         .as_ref()?;
-    let path = dir.join(model);
     let mut builder = Session::builder(environment)
         .map_err(text)?
         .with_execution_providers([ep::DirectML::default().build()])
@@ -141,8 +160,8 @@ fn session(dir: &Path, model: &str, sizes: &[(&str, usize)]) -> Result<Session, 
         builder = builder.with_dimension_override(name, size as i64).map_err(text)?;
     }
     builder
-        .commit_from_file(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .commit_from_file(model_path)
+        .map_err(|e| format!("{}: {e}", model_path.display()))
 }
 
 /// UNISAL's input: about 110 cells of 32 px with the frame's aspect ratio.
@@ -284,5 +303,134 @@ mod tests {
         let held = model.weights(&second, size).unwrap();
         let next = ImportanceModel::load(&models_dir(), size, true).unwrap().weights(&second, size).unwrap();
         assert!(held.iter().zip(&next).any(|(a, b)| (a - b).abs() > 1e-2));
+    }
+
+    #[test]
+    #[ignore = "benchmarks MobPainter ONNX models via production ort + DirectML.dll"]
+    fn benchmark_mobpainter_directml() {
+        let cwd = std::env::current_dir().unwrap();
+        let resolve = |var: &str, default_rel: &str| {
+            let p = std::path::PathBuf::from(
+                std::env::var(var).unwrap_or_else(|_| default_rel.to_string()),
+            );
+            if p.is_absolute() { p } else { cwd.join(p) }
+        };
+        let runtime_dir = resolve("TEEKAS_MODELS", "release\\models");
+        let onnx_dir = resolve("MOBPAINTER_ONNX_DIR", "ml\\artifacts\\onnx");
+        let load_model = |model_path: &Path, sizes: &[(&str, usize)]| -> Session {
+            static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+            let env = ENV.get_or_init(|| {
+                let _ = ort::util::preload_dylib(runtime_dir.join("DirectML.dll"));
+                ort::init_from(runtime_dir.join("onnxruntime.dll"))
+                    .expect("init onnxruntime.dll")
+                    .with_name("mobpainter_bench")
+                    .build()
+                    .expect("build ort env")
+            });
+            let mut b = Session::builder(env)
+                .unwrap()
+                .with_execution_providers([ep::DirectML::default().build()])
+                .unwrap()
+                .with_memory_pattern(false)
+                .unwrap();
+            for &(name, val) in sizes {
+                b = b.with_dimension_override(name, val as i64).unwrap();
+            }
+            b.commit_from_file(model_path).expect("load onnx")
+        };
+
+        let percentile = |sorted: &[f64], p: f64| -> f64 {
+            let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+            sorted[idx.min(sorted.len() - 1)]
+        };
+
+        // 1. BrushEncoder (275 brushes x 4 x 64 x 64) - one-time per brush set
+        let n_brushes = 275usize;
+        let mut brush_sess = load_model(
+            &onnx_dir.join("brush_encoder.onnx"),
+            &[("n_brushes", n_brushes)],
+        );
+        let brush_data = vec![0.5f32; n_brushes * 4 * 64 * 64];
+        let mut brush_z = Vec::new();
+        let mut brush_times = Vec::new();
+        for i in 0..12 {
+            let t0 = std::time::Instant::now();
+            let inp = Tensor::from_array(([n_brushes, 4, 64, 64], brush_data.clone())).unwrap();
+            let outs = brush_sess.run(ort::inputs![inp]).unwrap();
+            let (_, data) = outs[0].try_extract_tensor::<f32>().unwrap();
+            if i == 0 {
+                brush_z = data.to_vec();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if i >= 2 {
+                brush_times.push(ms);
+            }
+        }
+        brush_times.sort_by(|a, b| a.total_cmp(b));
+        let brush_mean = brush_times.iter().sum::<f64>() / brush_times.len() as f64;
+        eprintln!(
+            "[DirectML] brush_encoder (N={n_brushes}, 64x64): mean={brush_mean:.2} ms | p50={:.2} ms | p95={:.2} ms",
+            percentile(&brush_times, 0.50),
+            percentile(&brush_times, 0.95),
+        );
+
+        for (h, w) in [(256usize, 448usize), (320, 320), (480, 480)] {
+            // 2a. Dense CanvasProposalNet
+            let mut dense_sess = load_model(
+                &onnx_dir.join("mob_painter_dense.onnx"),
+                &[("h", h), ("w", w), ("h4", h / 4), ("w4", w / 4)],
+            );
+            let inp_data = vec![0.25f32; 10 * h * w];
+            let mut times = Vec::new();
+            for i in 0..35 {
+                let t0 = std::time::Instant::now();
+                let inp = Tensor::from_array(([1, 10, h, w], inp_data.clone())).unwrap();
+                let outs = dense_sess.run(ort::inputs![inp]).unwrap();
+                let _ = outs[0].try_extract_tensor::<f32>().unwrap();
+                let _ = outs[1].try_extract_tensor::<f32>().unwrap();
+                let _ = outs[2].try_extract_tensor::<f32>().unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if i >= 5 {
+                    times.push(ms);
+                }
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            eprintln!(
+                "[DirectML] mob_painter_dense ({h}x{w}): mean={mean:.2} ms | p50={:.2} ms | p95={:.2} ms",
+                percentile(&times, 0.50),
+                percentile(&times, 0.95),
+            );
+
+            // 2b. The app's graph: dense net + peak picking + brush matching
+            let mut peaks_sess = load_model(
+                &onnx_dir.join("mob_painter_peaks.onnx"),
+                &[("h", h), ("w", w), ("h4", h / 4), ("w4", w / 4), ("n_brushes", n_brushes)],
+            );
+            let weights = vec![1.0f32; (h / 4) * (w / 4)];
+            let mut times = Vec::new();
+            for i in 0..35 {
+                let t0 = std::time::Instant::now();
+                let inp = Tensor::from_array(([1, 10, h, w], inp_data.clone())).unwrap();
+                let cw = Tensor::from_array(([1, 1, h / 4, w / 4], weights.clone())).unwrap();
+                let z = Tensor::from_array(([n_brushes, 128], brush_z.clone())).unwrap();
+                let outs = peaks_sess.run(ort::inputs![inp, cw, z]).unwrap();
+                let _ = outs[0].try_extract_tensor::<f32>().unwrap();
+                let _ = outs[1].try_extract_tensor::<i64>().unwrap();
+                let _ = outs[2].try_extract_tensor::<f32>().unwrap();
+                let _ = outs[3].try_extract_tensor::<f32>().unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if i >= 5 {
+                    times.push(ms);
+                }
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            eprintln!(
+                "[DirectML] mob_painter_peaks ({h}x{w}): mean={mean:.2} ms | p50={:.2} ms | p95={:.2} ms",
+                percentile(&times, 0.50),
+                percentile(&times, 0.95),
+            );
+        }
     }
 }

@@ -1,0 +1,368 @@
+"""Stage 2: Teacher Distillation on Multi-Domain Images (Photos + Anime + Cartoons).
+
+Fine-tunes a Stage 1 pretrained MobPainter checkpoint on real-image evolutionary teacher
+trajectories collected by `collect_teacher_data.py`, using rotation-only augmentations
+(no mirror flips - Minecraft mob sprites are asymmetric!) and optional synthetic replay
+to prevent rare-mob embedding drift.
+
+Examples:
+    # Local smoke test on RTX 3050 Ti:
+    py -3.10 ml/train_stage2.py --data-dir ml/data/smoke_shards --init-ckpt ml/artifacts/stage1_overfit_smoke/latest.pt --steps 40 --batch-size 4 --log-every 10 --val-every 20 --out ml/artifacts/stage2_smoke
+
+    # Full Stage 2 distillation on Vast.ai RTX 4090:
+    python ml/train_stage2.py --data-dir ml/data/teacher_shards --init-ckpt ml/artifacts/stage1_v1/best.pt --steps 15000 --batch-size 24 --amp bf16 --lr 2e-4 --export-onnx --out ml/artifacts/stage2_v1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Dict, Iterator, Optional
+
+import torch
+from torch.utils.data import DataLoader
+
+ML_DIR = Path(__file__).resolve().parent
+if str(ML_DIR) not in sys.path:
+    sys.path.insert(0, str(ML_DIR))
+
+from mobpainter.brushes import load_brush_set
+from mobpainter.compositor import build_proposal_input
+from mobpainter.config import DEFAULT_MOB_EXPORT_DIR, MobPainterConfig
+from mobpainter.losses import LossWeights, compute_stage1_loss, evaluate_delta_e_recovery
+from mobpainter.model import MobPainter
+from mobpainter.shard_dataset import (
+    AspectBucketBatchSampler,
+    TeacherShardDataset,
+    collate_teacher_batch,
+    move_batch_to_device,
+)
+from mobpainter.synthetic import SyntheticBatch, SyntheticStrokeGenerator
+
+
+def cosine_lr(step: int, total_steps: int, base_lr: float, warmup_steps: int, min_lr: float) -> float:
+    if step < warmup_steps:
+        return base_lr * float(step + 1) / float(max(1, warmup_steps))
+    progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+    progress = min(max(progress, 0.0), 1.0)
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Stage 2 Teacher Distillation for MobPainter.")
+    p.add_argument("--data-dir", type=Path, required=True, help="Directory containing train/val shards")
+    p.add_argument("--mob-dir", type=Path, default=DEFAULT_MOB_EXPORT_DIR)
+    p.add_argument("--init-ckpt", type=Path, default=None, help="Stage 1 checkpoint to initialize from")
+    p.add_argument("--resume", type=Path, default=None, help="Stage 2 checkpoint to resume")
+    p.add_argument("--out", type=Path, default=ML_DIR / "artifacts" / "stage2")
+    p.add_argument("--steps", type=int, default=15000)
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--lr", type=float, default=2.0e-4)
+    p.add_argument("--min-lr", type=float, default=1.0e-5)
+    p.add_argument("--brush-lr-mult", type=float, default=0.5, help="LR multiplier for BrushEncoder")
+    p.add_argument("--warmup-steps", type=int, default=300)
+    p.add_argument("--weight-decay", type=float, default=1.0e-4)
+    p.add_argument("--grad-clip", type=float, default=2.0)
+    p.add_argument("--amp", choices=["fp16", "bf16", "none"], default="fp16")
+    p.add_argument(
+        "--synth-mix",
+        type=float,
+        default=0.15,
+        help="Fraction of steps using Stage 1 synthetic replay (prevents rare-mob forgetting)",
+    )
+    p.add_argument("--no-rot-aug", action="store_true", help="Disable 90k rotation augmentation")
+    p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--val-every", type=int, default=500)
+    p.add_argument("--save-every", type=int, default=2000)
+    p.add_argument("--max-val-batches", type=int, default=16)
+    p.add_argument("--oklab", action="store_true", help="Train with exact OKLab perceptual scoring")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--export-onnx", action="store_true")
+    return p.parse_args()
+
+
+def _infinite_loader(loader: DataLoader) -> Iterator[SyntheticBatch]:
+    while True:
+        for batch in loader:
+            yield batch
+
+
+def main() -> None:
+    args = parse_args()
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    cfg = MobPainterConfig(mob_export_dir=args.mob_dir, oklab_scoring=args.oklab)
+    brush_set = load_brush_set(
+        args.mob_dir,
+        shape_resolution=cfg.shape_resolution,
+        encoder_resolution=cfg.brush_encoder_size,
+        preserve_color=True,
+    ).to(device)
+    group_of_brush = torch.tensor(
+        [m.group_id for m in brush_set.meta], dtype=torch.long, device=device
+    )
+
+    train_ds = TeacherShardDataset(
+        args.data_dir, split="train", augment_rot90=not args.no_rot_aug
+    )
+    val_ds = TeacherShardDataset(args.data_dir, split="val", augment_rot90=False)
+
+    train_sampler = AspectBucketBatchSampler(
+        train_ds.shapes, batch_size=args.batch_size, shuffle=True, drop_last=False, seed=args.seed
+    )
+    val_sampler = AspectBucketBatchSampler(
+        val_ds.shapes, batch_size=args.batch_size, shuffle=False, drop_last=False, seed=args.seed
+    )
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_sampler=train_sampler,
+        collate_fn=collate_teacher_batch,
+        num_workers=args.num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_sampler=val_sampler,
+        collate_fn=collate_teacher_batch,
+        num_workers=0,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    model = MobPainter(cfg).to(device)
+    if args.init_ckpt is not None and args.resume is None:
+        ckpt = torch.load(args.init_ckpt, map_location=device)
+        model.load_state_dict(ckpt["model"])
+        print(f"Initialized Stage 2 weights from {args.init_ckpt} (step={ckpt.get('step', '?')})")
+
+    canvas_params = list(model.canvas_net.parameters()) + [model.logit_scale]
+    brush_params = list(model.brush_encoder.parameters())
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": canvas_params, "lr": args.lr, "lr_mult": 1.0},
+            {"params": brush_params, "lr": args.lr * args.brush_lr_mult, "lr_mult": args.brush_lr_mult},
+        ],
+        weight_decay=args.weight_decay,
+    )
+
+    use_amp = device.type == "cuda" and args.amp != "none"
+    amp_dtype = torch.bfloat16 if args.amp == "bf16" else torch.float16
+    scaler = torch.cuda.amp.GradScaler(enabled=(use_amp and amp_dtype == torch.float16))
+
+    start_step = 0
+    best_recovery = -1.0
+    if args.resume is not None and args.resume.is_file():
+        ckpt = torch.load(args.resume, map_location=device)
+        model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        if "scaler" in ckpt and scaler.is_enabled():
+            scaler.load_state_dict(ckpt["scaler"])
+        start_step = int(ckpt.get("step", 0))
+        best_recovery = float(ckpt.get("best_recovery", -1.0))
+        print(f"Resumed Stage 2 from {args.resume} at step {start_step} (best_recovery={best_recovery:.4f})")
+
+    synth: Optional[SyntheticStrokeGenerator] = None
+    if args.synth_mix > 0.0:
+        synth = SyntheticStrokeGenerator(
+            brush_set,
+            device=device,
+            luma_weight=cfg.luma_weight,
+            use_oklab=cfg.oklab_scoring,
+            max_bg_strokes=10,
+            num_gt_strokes=6,
+            noise_prob=0.25,
+        )
+
+    loss_weights = LossWeights()
+    metrics_path = args.out / "metrics.jsonl"
+    train_iter = _infinite_loader(train_loader)
+    print(
+        f"Stage 2 Distillation | device={device} | amp={args.amp} | "
+        f"train_snaps={len(train_ds)} val_snaps={len(val_ds)} | "
+        f"batch={args.batch_size} | steps={args.steps} | synth_mix={args.synth_mix:.2f} | out={args.out}"
+    )
+
+    t_start = time.perf_counter()
+    t_window = t_start
+    window_steps = 0
+    running: Dict[str, float] = {}
+
+    for step in range(start_step, args.steps):
+        lr = cosine_lr(
+            step,
+            args.steps,
+            base_lr=args.lr,
+            warmup_steps=min(args.warmup_steps, max(1, args.steps // 10)),
+            min_lr=args.min_lr,
+        )
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr * float(pg.get("lr_mult", 1.0))
+
+        use_synth = synth is not None and (torch.rand(1).item() < args.synth_mix)
+        if use_synth:
+            batch = synth.sample_batch(args.batch_size, 256, 256)
+        else:
+            batch = move_batch_to_device(next(train_iter), device)
+
+        x_in = build_proposal_input(
+            batch.target, batch.canvas, luma_weight=cfg.luma_weight, use_oklab=cfg.oklab_scoring
+        )
+
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+
+        with torch.cuda.amp.autocast(enabled=use_amp, dtype=amp_dtype):
+            brush_z = model.encode_brushes(brush_set.encoder_textures)
+            gain_pred, geom_pred, query_pred = model.canvas_net(x_in)
+            loss, step_metrics = compute_stage1_loss(
+                model=model,
+                gain_pred=gain_pred,
+                geom_pred=geom_pred,
+                query_pred=query_pred,
+                brush_embeddings=brush_z,
+                batch=batch,
+                weights=loss_weights,
+                group_of_brush=group_of_brush,
+            )
+
+        if not torch.isfinite(loss):
+            raise RuntimeError(f"Non-finite loss at Stage 2 step {step}: {step_metrics}")
+
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+        scaler.step(optimizer)
+        scaler.update()
+
+        for k, v in step_metrics.items():
+            running[k] = running.get(k, 0.0) + v
+        window_steps += 1
+
+        step_num = step + 1
+        if step_num % args.log_every == 0 or step_num == args.steps or step_num == 1:
+            now = time.perf_counter()
+            dt = max(now - t_window, 1.0e-6)
+            sps = window_steps / dt
+            avg = {k: v / window_steps for k, v in running.items()}
+            vram_gb = (
+                torch.cuda.max_memory_allocated(device) / (1024**3)
+                if device.type == "cuda"
+                else 0.0
+            )
+            print(
+                f"step {step_num:5d}/{args.steps} | lr={lr:.2e} | {sps:.1f} it/s | "
+                f"vram={vram_gb:.2f}GB | loss={avg['loss']:.3f} "
+                f"(gain={avg['loss_gain']:.3f}, xy={avg['loss_xy']:.3f}, "
+                f"sc={avg['loss_scale']:.3f}, rot={avg['loss_rot']:.3f}, br={avg['loss_brush']:.3f}) | "
+                f"top1={avg['top1_acc']*100:.1f}% top5={avg['top5_acc']*100:.1f}% "
+                f"grp={avg.get('group_top1_acc', 0.0)*100:.1f}% | "
+                f"xy={avg['xy_err_px']:.2f}px sc={avg['scale_rel_err']*100:.1f}% "
+                f"ang={avg['ang_err_deg']:.1f}deg"
+            )
+            with metrics_path.open("a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {"phase": "train", "step": step_num, "lr": lr, "it_per_s": sps, **avg}
+                    )
+                    + "\n"
+                )
+            running.clear()
+            window_steps = 0
+            t_window = now
+
+        if step_num % args.val_every == 0 or step_num == args.steps:
+            model.eval()
+            val_acc: Dict[str, float] = {}
+            n_val = 0
+            with torch.no_grad():
+                brush_z_val = model.encode_brushes(brush_set.encoder_textures)
+                for vi, vb_cpu in enumerate(val_loader):
+                    if vi >= args.max_val_batches:
+                        break
+                    vb = move_batch_to_device(vb_cpu, device)
+                    vx = build_proposal_input(
+                        vb.target, vb.canvas, luma_weight=cfg.luma_weight, use_oklab=cfg.oklab_scoring
+                    )
+                    with torch.cuda.amp.autocast(enabled=use_amp, dtype=amp_dtype):
+                        vg, vgeo, vq = model.canvas_net(vx)
+                        _, vm = compute_stage1_loss(
+                            model=model,
+                            gain_pred=vg,
+                            geom_pred=vgeo,
+                            query_pred=vq,
+                            brush_embeddings=brush_z_val,
+                            batch=vb,
+                            weights=loss_weights,
+                            group_of_brush=group_of_brush,
+                        )
+                    rec = evaluate_delta_e_recovery(
+                        model, brush_set, vb, luma_weight=cfg.luma_weight, use_oklab=cfg.oklab_scoring
+                    )
+                    for k, v in {**vm, **rec}.items():
+                        val_acc[k] = val_acc.get(k, 0.0) + v
+                    n_val += 1
+
+            if n_val > 0:
+                val_acc = {k: v / n_val for k, v in val_acc.items()}
+                print(
+                    f"  [VAL step {step_num:5d}] loss={val_acc['loss']:.3f} | "
+                    f"top1={val_acc['top1_acc']*100:.1f}% top5={val_acc['top5_acc']*100:.1f}% "
+                    f"grp={val_acc.get('group_top1_acc', 0.0)*100:.1f}% | "
+                    f"xy={val_acc['xy_err_px']:.2f}px ang={val_acc['ang_err_deg']:.1f}deg | "
+                    f"dE_recovery={val_acc['val_gain_recovery']*100:.1f}% "
+                    f"(improved={val_acc['val_improved_frac']*100:.0f}%)"
+                )
+                with metrics_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({"phase": "val", "step": step_num, **val_acc}) + "\n")
+
+                if val_acc["val_gain_recovery"] > best_recovery:
+                    best_recovery = val_acc["val_gain_recovery"]
+                    torch.save(
+                        {
+                            "step": step_num,
+                            "model": model.state_dict(),
+                            "optimizer": optimizer.state_dict(),
+                            "scaler": scaler.state_dict(),
+                            "best_recovery": best_recovery,
+                            "val_metrics": val_acc,
+                        },
+                        args.out / "best.pt",
+                    )
+
+        if step_num % args.save_every == 0 or step_num == args.steps:
+            torch.save(
+                {
+                    "step": step_num,
+                    "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scaler": scaler.state_dict(),
+                    "best_recovery": best_recovery,
+                },
+                args.out / "latest.pt",
+            )
+
+    total_sec = time.perf_counter() - t_start
+    print(f"Finished Stage 2 ({args.steps} steps) in {total_sec:.1f}s | best dE_recovery={best_recovery*100:.1f}%")
+
+    if args.export_onnx:
+        from export_onnx import export_all
+
+        best_ckpt = args.out / "best.pt"
+        if best_ckpt.is_file():
+            ckpt = torch.load(best_ckpt, map_location="cpu")
+            model.load_state_dict(ckpt["model"])
+        export_all(model, args.out / "onnx")
+
+
+if __name__ == "__main__":
+    main()

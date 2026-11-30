@@ -19,6 +19,7 @@ settings.toml
 
 # Runtime-generated UI state and user presets
 ui_language.txt
+ui_state.toml
 /presets/
 /.library_trash/
 /frame_sets/
@@ -46,3 +47,8 @@ Thumbs.db
 /minecraft/mob-exporter/.gradle-user/
 /minecraft/mob-exporter/build/
 /minecraft/mob-exporter/run/
+
+# ML artifacts, checkpoints, and local datasets
+/ml/artifacts/
+/ml/data/
+

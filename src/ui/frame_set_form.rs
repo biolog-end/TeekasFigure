@@ -64,28 +64,40 @@ impl FrameSetForm {
                         ui.label(lang.t("Until (blank = end of video)", "До (пусто = конец видео)"));
                         ui.text_edit_singleline(&mut self.end); ui.end_row();
                         ui.label(lang.t("Capture every, seconds", "Снимок каждые, секунд"));
-                        ui.add(egui::DragValue::new(&mut self.interval).speed(0.1)); ui.end_row();
+                        ui.add(
+                            egui::DragValue::new(&mut self.interval)
+                                .speed(0.1)
+                                .custom_parser(super::settings_screen::parse_math_expr),
+                        ); ui.end_row();
                         ui.label(lang.t("Maximum frame side, pixels", "Максимальная сторона кадра, пикселей"));
-                        ui.add(egui::DragValue::new(&mut self.max_side).speed(16.0)); ui.end_row();
+                        ui.add(
+                            egui::DragValue::new(&mut self.max_side)
+                                .speed(16.0)
+                                .custom_parser(super::settings_screen::parse_math_u32),
+                        ); ui.end_row();
                     });
                     ui.small(lang.t("Example: 2:00 to 3:00, every 2 seconds → about 30 pictures.", "Например: с 2:00 до 3:00, каждые 2 секунды → около 30 картинок."));
                     egui::ComboBox::from_id_salt("frame_background_mode").selected_text(match self.background {
                         Background::Keep => lang.t("Keep background", "Сохранить фон"),
                         Background::Border => lang.t("Remove plain background", "Удалить однотонный фон"),
-                        Background::Ai => lang.t("AI foreground (U²-Net)", "Выделить объект — ИИ (U²-Net)"),
+                        Background::Ai => lang.t("AI foreground (U²-Net)", "Выделить объект - ИИ (U²-Net)"),
                     }).show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.background,Background::Keep,lang.t("Keep background", "Сохранить фон"));
                         ui.selectable_value(&mut self.background,Background::Border,lang.t("Remove plain background (Bad Apple)", "Удалить однотонный фон (Bad Apple)"));
-                        ui.selectable_value(&mut self.background,Background::Ai,lang.t("AI foreground (U²-Net)", "Выделить объект — ИИ (U²-Net)"));
+                        ui.selectable_value(&mut self.background,Background::Ai,lang.t("AI foreground (U²-Net)", "Выделить объект - ИИ (U²-Net)"));
                     });
                     if self.background == Background::Border {
-                        ui.add(egui::Slider::new(&mut self.tolerance,0..=255).text(lang.t("Color tolerance", "Допуск цвета")));
+                        ui.add(
+                            egui::Slider::new(&mut self.tolerance, 0..=255)
+                                .text(lang.t("Color tolerance", "Допуск цвета"))
+                                .custom_parser(super::settings_screen::parse_math_u32),
+                        );
                         ui.small(lang.t("Removes the dominant border color connected to the frame edges.", "Убирает основной цвет фона, связанный с краями кадра."));
                     }
                     if self.background == Background::Ai {
                         ui.small(lang.t("Runs locally on CPU. Complex scenes can need manual cleanup.", "Работает локально на CPU. Сложные сцены могут требовать ручной доработки."));
                         if frame_set::model_path(base).is_none() {
-                            ui.colored_label(egui::Color32::from_rgb(255,160,45),lang.t("U²-Net model is missing. Setup instructions are in README.", "Модель U²-Net не найдена. Инструкция по установке — в README."));
+                            ui.colored_label(egui::Color32::from_rgb(255,160,45),lang.t("U²-Net model is missing. Setup instructions are in README.", "Модель U²-Net не найдена. Инструкция по установке - в README."));
                         }
                     }
                     ui.checkbox(&mut self.crop,lang.t("Crop transparent margins", "Обрезать прозрачные поля"));

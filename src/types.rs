@@ -105,5 +105,6 @@ pub struct EvalUniforms {
     pub luma_weight: f32,
     /// Nonzero: the solving pass also picks the opacity of tinted brushes.
     pub solve_alpha: u32,
-    pub _padding: u32,
+    /// Nonzero: errors are measured in OKLab, weighted by `luma_weight`.
+    pub oklab: u32,
 }

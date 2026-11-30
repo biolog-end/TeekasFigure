@@ -30,6 +30,58 @@ pub enum ScreenAction {
     },
 }
 
+/// A preset selected in the Presets dropdown (either built into the app or a user file).
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum SelectedPreset {
+    Builtin(settings::BuiltinPresetId),
+    User(String),
+}
+
+impl SelectedPreset {
+    fn encode(&self) -> String {
+        match self {
+            Self::Builtin(id) => format!("builtin:{}", id.key()),
+            Self::User(name) => format!("user:{name}"),
+        }
+    }
+
+    fn decode(raw: &str) -> Option<Self> {
+        if let Some(key) = raw.strip_prefix("builtin:") {
+            settings::BuiltinPresetId::from_key(key).map(Self::Builtin)
+        } else {
+            raw.strip_prefix("user:")
+                .filter(|name| !name.is_empty())
+                .map(|name| Self::User(name.to_string()))
+        }
+    }
+}
+
+/// Lightweight UI selection state persisted next to `settings.toml` so
+/// returning from a run or restarting the app keeps the last picked target
+/// media and preset.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct UiState {
+    #[serde(default)]
+    selected_media: Option<String>,
+    #[serde(default)]
+    selected_preset: Option<String>,
+}
+
+const UI_STATE_FILE: &str = "ui_state.toml";
+
+fn load_ui_state(base_dir: &Path) -> UiState {
+    std::fs::read_to_string(base_dir.join(UI_STATE_FILE))
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_ui_state(base_dir: &Path, state: &UiState) {
+    if let Ok(text) = toml::to_string_pretty(state) {
+        let _ = std::fs::write(base_dir.join(UI_STATE_FILE), text);
+    }
+}
+
 /// Owns the editable settings form and all UI-only state.
 pub struct SettingsScreen {
     /// Working copy of the settings (bound to the widgets).
@@ -46,9 +98,9 @@ pub struct SettingsScreen {
     media_files: Vec<PathBuf>,
     selected_media: Option<usize>,
 
-    /// Discovered preset names.
+    /// Discovered user preset names.
     presets: Vec<String>,
-    selected_preset: Option<usize>,
+    selected_preset: Option<SelectedPreset>,
     new_preset_name: String,
 
     /// Last status line (message, is_error).
@@ -142,7 +194,58 @@ impl SettingsScreen {
         screen.refresh_media();
         screen.refresh_library();
         screen.refresh_presets();
+        screen.restore_ui_state();
         screen
+    }
+
+    fn restore_ui_state(&mut self) {
+        let state = load_ui_state(&self.base_dir);
+        if let Some(name) = state.selected_media {
+            if let Some(idx) = self.media_files.iter().position(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy() == name)
+                    .unwrap_or(false)
+            }) {
+                self.selected_media = Some(idx);
+            }
+        }
+        if let Some(raw) = state.selected_preset {
+            match SelectedPreset::decode(&raw) {
+                Some(SelectedPreset::Builtin(id)) => {
+                    self.selected_preset = Some(SelectedPreset::Builtin(id));
+                }
+                Some(SelectedPreset::User(name))
+                    if self.presets.iter().any(|n| n == &name) =>
+                {
+                    self.selected_preset = Some(SelectedPreset::User(name));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn save_ui_state(&self) {
+        let selected_media = self
+            .selected_media
+            .and_then(|i| self.media_files.get(i))
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let selected_preset = self.selected_preset.as_ref().map(SelectedPreset::encode);
+        save_ui_state(
+            &self.base_dir,
+            &UiState {
+                selected_media,
+                selected_preset,
+            },
+        );
+    }
+
+    /// Persist UI selections (selected media, preset) and valid settings on exit.
+    pub fn persist_state(&self) {
+        self.save_ui_state();
+        if self.settings.validate().is_ok() {
+            let _ = self.settings.save(&self.settings_path);
+        }
     }
 
     /// Rescan input_media/ for supported files.
@@ -183,8 +286,8 @@ impl SettingsScreen {
     /// Rescan the presets directory.
     fn refresh_presets(&mut self) {
         self.presets = settings::list_presets(&self.presets_dir);
-        if let Some(i) = self.selected_preset {
-            if i >= self.presets.len() {
+        if let Some(SelectedPreset::User(name)) = &self.selected_preset {
+            if !self.presets.iter().any(|n| n == name) {
                 self.selected_preset = None;
             }
         }
@@ -500,6 +603,7 @@ impl SettingsScreen {
                 );
                 if let Some(pick) = pick {
                     self.selected_media = self.media_files.iter().position(|p| *p == pick);
+                    self.save_ui_state();
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -580,7 +684,7 @@ impl SettingsScreen {
                 });
                 ui.small(lang.t(
                     "Palette and exposure stay fixed throughout the video. Resolution and FPS use generation settings. Large sprites cannot reproduce a fine pixel pattern; try larger cells or disable mixing.",
-                    "Палитра и параметры яркости постоянны для всего видео. Размер и FPS — из настроек генерации. Крупные спрайты не повторят мелкую сетку: увеличьте ячейки или выключите смешивание.",
+                    "Палитра и параметры яркости постоянны для всего видео. Размер и FPS - из настроек генерации. Крупные спрайты не повторят мелкую сетку: увеличьте ячейки или выключите смешивание.",
                 ));
             });
         if let Some((source,adapted,palette)) = self.adaptation_preview.as_ref()
@@ -596,6 +700,7 @@ impl SettingsScreen {
                             }
                             if ui.add_enabled(!self.is_busy(),egui::Button::new(lang.t("Use", "Выбрать"))).clicked() {
                                 self.selected_media = self.media_files.iter().position(|p| p == path);
+                                self.save_ui_state();
                             }
                         });
                     }
@@ -803,6 +908,7 @@ impl SettingsScreen {
                     self.refresh_library();
                     if let Some(path) = outcome.select_media {
                         self.selected_media = self.media_files.iter().position(|p| *p == path);
+                        self.save_ui_state();
                     }
                     match outcome.result {
                         Ok(m) => self.set_status(m, false),
@@ -908,7 +1014,7 @@ impl SettingsScreen {
                 if ui
                     .button(lang.t(
                         "1. Target images / videos",
-                        "1. Что собираем — фото / видео",
+                        "1. Что собираем - фото / видео",
                     ))
                     .clicked()
                 {
@@ -918,7 +1024,7 @@ impl SettingsScreen {
                 if ui
                     .button(lang.t(
                         "2. Building block photos",
-                        "2. Из каких картинок — фотографии",
+                        "2. Из каких картинок - фотографии",
                     ))
                     .clicked()
                 {
@@ -996,20 +1102,51 @@ impl SettingsScreen {
         ui.strong(lang.t("Presets", "Пресеты"));
 
         ui.horizontal(|ui| {
-            let selected_label = self
-                .selected_preset
-                .and_then(|i| self.presets.get(i))
-                .cloned()
-                .unwrap_or_else(|| lang.t("— none —", "— нет —").to_string());
+            let selected_label = match &self.selected_preset {
+                Some(SelectedPreset::Builtin(id)) => {
+                    let p = settings::find_builtin_preset(*id);
+                    lang.t(p.en, p.ru).to_string()
+                }
+                Some(SelectedPreset::User(name)) => name.clone(),
+                None => lang.t("- none -", "- нет -").to_string(),
+            };
 
+            let prev_preset = self.selected_preset.clone();
             egui::ComboBox::from_id_salt("preset_picker")
                 .selected_text(selected_label)
                 .width(220.0)
                 .show_ui(ui, |ui| {
-                    for (i, name) in self.presets.iter().enumerate() {
-                        ui.selectable_value(&mut self.selected_preset, Some(i), name.clone());
+                    ui.label(
+                        egui::RichText::new(lang.t("Built-in", "Базовые"))
+                            .small()
+                            .weak(),
+                    );
+                    for p in settings::builtin_presets() {
+                        ui.selectable_value(
+                            &mut self.selected_preset,
+                            Some(SelectedPreset::Builtin(p.id)),
+                            lang.t(p.en, p.ru),
+                        );
+                    }
+                    if !self.presets.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(lang.t("Saved", "Сохранённые"))
+                                .small()
+                                .weak(),
+                        );
+                        for name in &self.presets {
+                            ui.selectable_value(
+                                &mut self.selected_preset,
+                                Some(SelectedPreset::User(name.clone())),
+                                name.clone(),
+                            );
+                        }
                     }
                 });
+            if self.selected_preset != prev_preset {
+                self.save_ui_state();
+            }
 
             let has_selection = self.selected_preset.is_some();
             if ui
@@ -1019,47 +1156,58 @@ impl SettingsScreen {
                 )
                 .clicked()
             {
-                if let Some(name) = self
-                    .selected_preset
-                    .and_then(|i| self.presets.get(i))
-                    .cloned()
-                {
-                    match settings::load_preset(&self.presets_dir, &name) {
-                        Ok(s) => {
-                            self.settings = s;
-                            self.set_status(
-                                format!(
-                                    "{} '{}'",
-                                    lang.t("Loaded preset", "Загружен пресет"),
-                                    name
-                                ),
-                                false,
-                            );
-                        }
-                        Err(e) => self.set_status(
-                            format!("{}: {}", lang.t("Load failed", "Ошибка загрузки"), e),
-                            true,
-                        ),
+                match self.selected_preset.clone() {
+                    Some(SelectedPreset::Builtin(id)) => {
+                        let p = settings::find_builtin_preset(id);
+                        self.settings = p.apply_preserving(&self.settings);
+                        self.save_ui_state();
+                        self.set_status(
+                            format!(
+                                "{} '{}'",
+                                lang.t("Loaded preset", "Загружен пресет"),
+                                lang.t(p.en, p.ru)
+                            ),
+                            false,
+                        );
                     }
+                    Some(SelectedPreset::User(name)) => {
+                        match settings::load_preset(&self.presets_dir, &name) {
+                            Ok(s) => {
+                                self.settings = s;
+                                self.save_ui_state();
+                                self.set_status(
+                                    format!(
+                                        "{} '{}'",
+                                        lang.t("Loaded preset", "Загружен пресет"),
+                                        name
+                                    ),
+                                    false,
+                                );
+                            }
+                            Err(e) => self.set_status(
+                                format!("{}: {}", lang.t("Load failed", "Ошибка загрузки"), e),
+                                true,
+                            ),
+                        }
+                    }
+                    None => {}
                 }
             }
 
+            let is_user_preset = matches!(self.selected_preset, Some(SelectedPreset::User(_)));
             if ui
                 .add_enabled(
-                    has_selection,
+                    is_user_preset,
                     egui::Button::new(lang.t("Delete", "Удалить")),
                 )
                 .clicked()
             {
-                if let Some(name) = self
-                    .selected_preset
-                    .and_then(|i| self.presets.get(i))
-                    .cloned()
-                {
+                if let Some(SelectedPreset::User(name)) = self.selected_preset.clone() {
                     match settings::delete_preset(&self.presets_dir, &name) {
                         Ok(_) => {
                             self.selected_preset = None;
                             self.refresh_presets();
+                            self.save_ui_state();
                             self.set_status(
                                 format!("{} '{}'", lang.t("Deleted preset", "Удалён пресет"), name),
                                 false,
@@ -1093,7 +1241,8 @@ impl SettingsScreen {
                         Ok(_) => {
                             self.new_preset_name.clear();
                             self.refresh_presets();
-                            self.selected_preset = self.presets.iter().position(|n| *n == name);
+                            self.selected_preset = Some(SelectedPreset::User(name.clone()));
+                            self.save_ui_state();
                             self.set_status(
                                 format!("{} '{}'", lang.t("Saved preset", "Сохранён пресет"), name),
                                 false,
@@ -1116,19 +1265,27 @@ impl SettingsScreen {
         egui::CollapsingHeader::new(lang.t("General", "Основное"))
             .default_open(true)
             .show(ui, |ui| {
-                toggle(ui,true,&mut self.settings.perceptual_scoring,
-                    lang.t("Prioritize brightness (BT.709 luma / color)", "Приоритет яркости (BT.709: яркость / цвет)"));
-                slider_f32(ui,self.settings.perceptual_scoring,&mut self.settings.luma_weight,1.0..=12.0,
+                if ui.checkbox(&mut self.settings.perceptual_scoring,
+                    lang.t("Prioritize brightness (BT.709 luma / color)", "Приоритет яркости (BT.709: яркость / цвет)")).changed()
+                    && self.settings.perceptual_scoring {
+                    self.settings.oklab_scoring = false;
+                }
+                if ui.checkbox(&mut self.settings.oklab_scoring,
+                    lang.t("Compare colors in OKLab", "Сравнивать цвета в OKLab")).changed()
+                    && self.settings.oklab_scoring {
+                    self.settings.perceptual_scoring = false;
+                }
+                slider_f32(ui,self.settings.perceptual_scoring || self.settings.oklab_scoring,&mut self.settings.luma_weight,1.0..=12.0,
                     lang.t("Luma weight (chroma: 1 + 1)", "Вес яркости (цвет: 1 + 1)"));
                 ui.small(lang.t(
-                    "Applies to ALL image / video modes. Default: 1:1:1. Off uses RGB. This is a tunable preference, not a complete human-vision model.",
-                    "Для ВСЕХ режимов фото / видео. По умолчанию 1:1:1. Без галочки — RGB. Это настраиваемый приоритет, а не полная модель зрения.",
+                    "Applies to ALL image / video modes. Default: 1:1:1. Neither box uses RGB. OKLab is closer to how the eye sees color differences; the luma weight applies to its lightness. This is a tunable preference, not a complete human-vision model.",
+                    "Для ВСЕХ режимов фото / видео. По умолчанию 1:1:1. Без галочек - RGB. OKLab ближе к тому, как глаз различает цвета; вес яркости действует на его светлоту. Это настраиваемый приоритет, а не полная модель зрения.",
                 ));
                 slider_u32(
                     ui,
                     true,
                     &mut self.settings.batch_size,
-                    1..=4096,
+                    1..=20_000,
                     lang.t(
                         "Batch size (initial population)",
                         "Размер пакета (нач. популяция)",
@@ -1212,6 +1369,17 @@ impl SettingsScreen {
                         "Оригинальные цвета фигур (raw_shapes/)",
                     ),
                 );
+                toggle(
+                    ui,
+                    self.settings.use_original_colors
+                        && (self.settings.perceptual_scoring || self.settings.oklab_scoring),
+                    &mut self.settings.neural_proposals,
+                    lang.t("MobPainter neural network instead of evolution", "Нейросеть MobPainter вместо эволюции"),
+                );
+                ui.label(egui::RichText::new(lang.t(
+                    "About 2× faster at equal quality. Needs original colors and BT.709 or OKLab scoring.",
+                    "Примерно в 2 раза быстрее при том же качестве. Нужны оригинальные цвета и сравнение BT.709 или OKLab.",
+                )).weak());
                 let max_brushes = crate::algorithm::grid_search::MAX_BRUSHES;
                 let tinted_brushes = self.shape_photos.iter().filter(|p| p.prepared.is_some()).count();
                 toggle(
@@ -1355,8 +1523,8 @@ impl SettingsScreen {
                 if self.settings.diversity_mode {
                     ui.label(
                         egui::RichText::new(lang.t(
-                            "(disabled — conflicts with diversity mode)",
-                            "(выкл. — конфликтует с режимом разнообразия)",
+                            "(disabled - conflicts with diversity mode)",
+                            "(выкл. - конфликтует с режимом разнообразия)",
                         ))
                         .weak()
                         .italics(),
@@ -1430,8 +1598,8 @@ impl SettingsScreen {
             if is_video {
                 ui.label(
                     egui::RichText::new(lang.t(
-                        "Selected input is a video — the progress GIF applies to images only.",
-                        "Выбрано видео — GIF процесса работает только для изображений.",
+                        "Selected input is a video - the progress GIF applies to images only.",
+                        "Выбрано видео - GIF процесса работает только для изображений.",
                     ))
                     .weak()
                     .italics(),
@@ -1479,8 +1647,8 @@ impl SettingsScreen {
             if !is_video {
                 ui.label(
                     egui::RichText::new(lang.t(
-                        "Selected input is an image — video options are inactive.",
-                        "Выбрано изображение — параметры видео неактивны.",
+                        "Selected input is an image - video options are inactive.",
+                        "Выбрано изображение - параметры видео неактивны.",
                     ))
                     .weak()
                     .italics(),
@@ -1662,7 +1830,8 @@ impl SettingsScreen {
             return ScreenAction::None;
         }
 
-        // Persist the form to settings.toml so the next launch reflects it.
+        // Persist the form and UI selections so returning from a run or restarting keeps them.
+        self.save_ui_state();
         if let Err(e) = self.settings.save(&self.settings_path) {
             log::warn!("Failed to persist settings.toml on start: {}", e);
         }
@@ -1751,7 +1920,181 @@ fn photo_grid(
     (picked, rows)
 }
 
-/// A u32 slider that supports typing an exact number, greyed out when disabled.
+/// Blender-style arithmetic expression parser for numeric inputs.
+/// Supports `+`, `-`, `*`, `/`, `%`, `^`/`**`, unicode `×`/`÷`, parentheses,
+/// unary `+`/`-`, decimal `.` or `,`, and scientific notation (e.g. `462*2`,
+/// `(1920-64)/4`, `2^10`, `0,5*3`). Returns `None` on invalid syntax,
+/// division by zero, or non-finite results.
+pub(crate) fn parse_math_expr(input: &str) -> Option<f64> {
+    let normalized: String = input
+        .chars()
+        .map(|c| match c {
+            ',' => '.',
+            '×' => '*',
+            '÷' => '/',
+            '−' | '–' => '-',
+            other => other,
+        })
+        .collect();
+    let mut parser = MathParser {
+        bytes: normalized.as_bytes(),
+        pos: 0,
+        depth: 0,
+    };
+    let val = parser.parse_add()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() || !val.is_finite() {
+        return None;
+    }
+    Some(val)
+}
+
+pub(crate) fn parse_math_u32(input: &str) -> Option<f64> {
+    parse_math_expr(input)
+        .filter(|&v| v >= 0.0)
+        .map(|v| v.round())
+}
+
+struct MathParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> MathParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_add(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_mul()?;
+        while let Some(op @ (b'+' | b'-')) = self.peek() {
+            self.pos += 1;
+            let rhs = self.parse_mul()?;
+            lhs = if op == b'+' { lhs + rhs } else { lhs - rhs };
+        }
+        Some(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Option<f64> {
+        let mut lhs = self.parse_unary()?;
+        while let Some(op @ (b'*' | b'/' | b'%')) = self.peek() {
+            // Leave `**` for parse_pow.
+            if op == b'*' && self.bytes.get(self.pos + 1) == Some(&b'*') {
+                break;
+            }
+            self.pos += 1;
+            let rhs = self.parse_unary()?;
+            lhs = match op {
+                b'*' => lhs * rhs,
+                b'/' => {
+                    if rhs == 0.0 {
+                        return None;
+                    }
+                    lhs / rhs
+                }
+                _ => {
+                    if rhs == 0.0 {
+                        return None;
+                    }
+                    lhs % rhs
+                }
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<f64> {
+        match self.peek()? {
+            b'+' => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            b'-' => {
+                self.pos += 1;
+                self.parse_unary().map(|v| -v)
+            }
+            _ => self.parse_pow(),
+        }
+    }
+
+    fn parse_pow(&mut self) -> Option<f64> {
+        let base = self.parse_primary()?;
+        if self.peek() == Some(b'^') {
+            self.pos += 1;
+            let exp = self.parse_unary()?;
+            Some(base.powf(exp))
+        } else if self.peek() == Some(b'*') && self.bytes.get(self.pos + 1) == Some(&b'*') {
+            self.pos += 2;
+            let exp = self.parse_unary()?;
+            Some(base.powf(exp))
+        } else {
+            Some(base)
+        }
+    }
+
+    fn parse_primary(&mut self) -> Option<f64> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'(') {
+            if self.depth >= 64 {
+                return None;
+            }
+            self.depth += 1;
+            self.pos += 1;
+            let val = self.parse_add()?;
+            if self.peek() != Some(b')') {
+                return None;
+            }
+            self.pos += 1;
+            self.depth -= 1;
+            return Some(val);
+        }
+        let start = self.pos;
+        let mut saw_digit = false;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            saw_digit = true;
+            self.pos += 1;
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                saw_digit = true;
+                self.pos += 1;
+            }
+        }
+        if !saw_digit {
+            return None;
+        }
+        // Optional scientific exponent (`1e4`, `2.5e-2`).
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            let exp_start = self.pos;
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let digits_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == digits_start {
+                self.pos = exp_start;
+            }
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse::<f64>()
+            .ok()
+    }
+}
+
+/// A u32 slider that supports typing exact numbers or math expressions (`462*2`), greyed out when disabled.
 fn slider_u32(
     ui: &mut egui::Ui,
     enabled: bool,
@@ -1763,12 +2106,13 @@ fn slider_u32(
         enabled,
         egui::Slider::new(&mut *value, range.clone())
             .text(label)
+            .custom_parser(parse_math_u32)
             .clamping(egui::SliderClamping::Never),
     );
     unstable_warning(ui, enabled && !range.contains(value));
 }
 
-/// An f32 slider that supports typing an exact number, greyed out when disabled.
+/// An f32 slider that supports typing exact numbers or math expressions (`1/3`, `0.5*2`), greyed out when disabled.
 fn slider_f32(
     ui: &mut egui::Ui,
     enabled: bool,
@@ -1781,6 +2125,7 @@ fn slider_f32(
         egui::Slider::new(&mut *value, range.clone())
             .text(label)
             .max_decimals(4)
+            .custom_parser(parse_math_expr)
             .clamping(egui::SliderClamping::Never),
     );
     unstable_warning(
@@ -1877,5 +2222,46 @@ mod tests {
                     .any(|section| section.format.color == egui::Color32::from_rgb(255, 160, 45)),
             _ => false,
         }));
+    }
+
+    #[test]
+    fn math_expr_parser_evaluates_blender_style_expressions() {
+        assert_eq!(parse_math_expr("462*2"), Some(924.0));
+        assert_eq!(parse_math_expr(" 1920 / 4 "), Some(480.0));
+        assert_eq!(parse_math_expr("(462 + 38) * 2"), Some(1000.0));
+        assert_eq!(parse_math_expr("2^10"), Some(1024.0));
+        assert_eq!(parse_math_expr("2**8"), Some(256.0));
+        assert_eq!(parse_math_expr("0,5 * 3"), Some(1.5));
+        assert_eq!(parse_math_expr("-1.5 + 4"), Some(2.5));
+        assert_eq!(parse_math_expr("10 * -2"), Some(-20.0));
+        assert_eq!(parse_math_expr("1e3 + 500"), Some(1500.0));
+        assert_eq!(parse_math_u32("500 / 3"), Some(167.0));
+        assert_eq!(parse_math_u32("5 - 10"), None);
+        assert_eq!(parse_math_expr("10 / 0"), None);
+        assert_eq!(parse_math_expr("462*"), None);
+        assert_eq!(parse_math_expr(""), None);
+    }
+
+    #[test]
+    fn ui_state_persists_selected_media_and_preset_across_restarts() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let media = base.join("input_media");
+        std::fs::create_dir_all(&media).unwrap();
+        image::RgbImage::new(2, 2).save(media.join("a_first.png")).unwrap();
+        image::RgbImage::new(2, 2).save(media.join("b_second.png")).unwrap();
+
+        let mut screen = SettingsScreen::new(base, Settings::default(), Language::Russian);
+        assert_eq!(screen.selected_media, Some(0));
+        screen.selected_media = Some(1);
+        screen.selected_preset = Some(SelectedPreset::Builtin(settings::BuiltinPresetId::MobsFast));
+        screen.persist_state();
+
+        let reopened = SettingsScreen::new(base, Settings::default(), Language::Russian);
+        assert_eq!(reopened.selected_media, Some(1));
+        assert_eq!(
+            reopened.selected_preset,
+            Some(SelectedPreset::Builtin(settings::BuiltinPresetId::MobsFast))
+        );
     }
 }

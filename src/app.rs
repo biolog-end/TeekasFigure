@@ -1,8 +1,8 @@
 // Application struct and main event loop using winit 0.30 ApplicationHandler trait.
 //
 // The app runs in a single window with two screens:
-//   * Screen::Settings    — the egui configuration form (start state)
-//   * Screen::Generation  — the live approximation + statistics overlay
+//   * Screen::Settings    - the egui configuration form (start state)
+//   * Screen::Generation  - the live approximation + statistics overlay
 //
 // Pressing "Start" in the Settings screen loads the chosen media + shapes,
 // builds the GPU resources on the already-created device, and switches to the
@@ -245,7 +245,7 @@ impl GenerationView {
                 stat_row(ui, lang.t("Rejected searches in a row", "Отклонено поисков подряд"), format!("{rejected} / {}", self.settings.max_rejections));
                 // Every search starts with no best yet; the row stays so nothing below moves.
                 let best = f32::from_bits(control.best_score.load(Ordering::Relaxed));
-                stat_row(ui, lang.t("Best delta (negative improves)", "Лучшее изменение ошибки (минус — улучшение)"), if best.is_finite() { format!("{best:.3}") } else { "—".into() });
+                stat_row(ui, lang.t("Best delta (negative improves)", "Лучшее изменение ошибки (минус - улучшение)"), if best.is_finite() { format!("{best:.3}") } else { "-".into() });
                 if self.settings.use_min_improvement { stat_row(ui, lang.t("Acceptance threshold", "Порог принятия"), format!("{:.3}", self.settings.min_improvement)); }
                 ui.separator();
                 self.brush_rows(ui);
@@ -301,7 +301,7 @@ impl GenerationView {
                 );
                 ui.small(lang.t(
                     "OS counters: once per second. Evaluation time is not GPU utilization.",
-                    "Системные счётчики: раз в секунду. Время оценки — не загрузка GPU.",
+                    "Системные счётчики: раз в секунду. Время оценки - не загрузка GPU.",
                 ));
                 });
                 ui.separator();
@@ -645,7 +645,9 @@ impl App {
             is_video
         );
 
-        // 2. Resize the window to fit the media within 90% of the display.
+        // 2. Compute target preview window size (applied only after loading
+        //    succeeds, and never forcing a surface size before the OS actually
+        //    resizes the window).
         let display_size = self
             .window
             .current_monitor()
@@ -665,10 +667,6 @@ impl App {
             ),
             display_size,
         );
-        let _ = self
-            .window
-            .request_inner_size(winit::dpi::PhysicalSize::new(win_size.0, win_size.1));
-        self.reconfigure_surface(win_size.0, win_size.1);
 
         // 3. Load and preprocess shapes (raw_shapes/ keeps original colors).
         let shape_root = io::library::shape_root(&self.base_dir, settings.shape_set.as_deref());
@@ -770,11 +768,42 @@ impl App {
         // 5. Algorithm components.
         let mut climber = HillClimber::new();
         climber.use_grid = use_grid;
+        // The networks were trained on BT.709 and OKLab error maps only.
+        let scoring_fits = settings.perceptual_scoring || settings.oklab_scoring;
+        if settings.neural_proposals && settings.use_original_colors && scoring_fits && !use_grid {
+            let models_dir = self.base_dir.join("models");
+            if crate::algorithm::NeuralProposalModel::models_present(&models_dir) {
+                let ncfg = crate::algorithm::NeuralProposalConfig {
+                    prefer_oklab: settings.oklab_scoring,
+                    ..Default::default()
+                };
+                match crate::algorithm::NeuralProposalModel::load(
+                    &models_dir,
+                    &models_dir,
+                    target_size,
+                    &shapes,
+                    settings.shape_resolution,
+                    ncfg,
+                ) {
+                    Ok(neural) => {
+                        log::info!(
+                            "MobPainter neural proposals active ({} brushes encoded, oklab_model={})",
+                            neural.num_brushes(),
+                            neural.uses_oklab_model()
+                        );
+                        climber.set_neural(Some(neural));
+                    }
+                    Err(error) => {
+                        log::warn!("MobPainter unavailable, using classic evolution: {error}");
+                    }
+                }
+            }
+        }
         let variants =
             crate::algorithm::brush_variants::BrushVariants::load(&shape_sources, &shapes, &settings);
         let mut generator = CandidateGenerator::new(settings.clone(), target_data, target_size);
         generator.set_variants(variants.clone());
-        let luma_weight = if settings.perceptual_scoring { settings.luma_weight } else { 0.0 };
+        let luma_weight = settings.scoring_luma_weight();
         let color_prior = settings.use_original_colors.then(|| {
             Arc::new(crate::algorithm::color_prior::ColorPrior::new(
                 &shapes,
@@ -831,6 +860,16 @@ impl App {
             None
         };
 
+        let video_pipeline = is_video.then(|| {
+            let mut pipeline = crate::algorithm::VideoPipeline::new();
+            pipeline.use_grid = use_grid;
+            pipeline.use_flow = true;
+            pipeline.set_optical_flow(crate::algorithm::optical_flow::OpticalFlow::from_models(
+                &self.base_dir.join("models"),
+            ));
+            pipeline.set_first_keyframe(generator.target_pixels(), target_size);
+            pipeline
+        });
         let ctx = GenerationContext {
             gpu,
             climber,
@@ -840,12 +879,7 @@ impl App {
             source_path: media_path.clone(),
             output_folder: self.output_folder.clone(),
             auto_saved: false,
-            video_pipeline: is_video.then(|| {
-                let mut pipeline = crate::algorithm::VideoPipeline::new();
-                pipeline.use_grid = use_grid;
-                pipeline.use_flow = true;
-                pipeline
-            }),
+            video_pipeline,
             video_decoder,
             output_frame_index: 0,
             scene_writer,
@@ -878,6 +912,17 @@ impl App {
                 );
             }
         }
+
+        if !self.window.is_maximized() {
+            let _ = self
+                .window
+                .request_inner_size(winit::dpi::PhysicalSize::new(win_size.0, win_size.1));
+        }
+        // Reconfigure to the window's *actual* size right now; if the OS applies
+        // `request_inner_size` asynchronously, `WindowEvent::Resized` will
+        // reconfigure again to match the new size.
+        let actual = self.window.inner_size();
+        self.reconfigure_surface(actual.width, actual.height);
 
         self.window
             .set_title("TeekasFigure - Running  (Space: pause, S: snapshot, Esc: settings)");
@@ -920,6 +965,17 @@ impl App {
                 return;
             }
         };
+
+        let surf_size = surface_texture.texture.size();
+        let win_size = self.window.inner_size();
+        if surf_size.width != win_size.width || surf_size.height != win_size.height {
+            drop(surface_texture);
+            self.reconfigure_surface(win_size.width, win_size.height);
+            self.window.request_redraw();
+            return;
+        }
+        let surf_w = surf_size.width.max(1) as f32;
+        let surf_h = surf_size.height.max(1) as f32;
 
         let surface_view = surface_texture
             .texture
@@ -964,16 +1020,12 @@ impl App {
             Screen::Generation(g) => {
                 let rect = canvas_rect.expect("Generation canvas layout");
                 let ppp = full_output.pixels_per_point;
-                g.gpu.blit_canvas_to_surface(
-                    &mut encoder,
-                    &surface_view,
-                    [
-                        rect.min.x * ppp,
-                        rect.min.y * ppp,
-                        (rect.width() * ppp).max(1.0),
-                        (rect.height() * ppp).max(1.0),
-                    ],
-                );
+                let x = (rect.min.x * ppp).clamp(0.0, (surf_w - 1.0).max(0.0));
+                let y = (rect.min.y * ppp).clamp(0.0, (surf_h - 1.0).max(0.0));
+                let w = (rect.width() * ppp).clamp(0.0, surf_w - x);
+                let h = (rect.height() * ppp).clamp(0.0, surf_h - y);
+                g.gpu
+                    .blit_canvas_to_surface(&mut encoder, &surface_view, [x, y, w, h]);
             }
             Screen::Settings(_) => {
                 let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1006,10 +1058,7 @@ impl App {
             .tessellate(full_output.shapes, full_output.pixels_per_point);
 
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [
-                self.window.inner_size().width.max(1),
-                self.window.inner_size().height.max(1),
-            ],
+            size_in_pixels: [surf_size.width.max(1), surf_size.height.max(1)],
             pixels_per_point: full_output.pixels_per_point,
         };
 
@@ -1298,7 +1347,7 @@ impl GenerationContext {
             total_removed = total_removed.saturating_add(removed);
 
             // Rebuild the canvas so the evolution evaluates against the right
-            // context — without the holes the removed shapes used to fill.
+            // context - without the holes the removed shapes used to fill.
             self.gpu.clear_canvas();
             for (_, p) in &self.image_scene_shapes {
                 self.gpu.composite_shape(p);
@@ -1313,12 +1362,26 @@ impl GenerationContext {
                 }
                 self.generator
                     .limit_dyed(self.image_scene_shapes.iter().map(|(_, p)| p));
-                let Some((candidate, _score)) = evolve_best_candidate(
-                    &self.gpu,
-                    &mut self.generator,
-                    &self.settings,
-                    &mut rng,
-                ) else {
+                let best = match self.climber.neural_mut() {
+                    Some(neural) => crate::algorithm::hill_climber::evolve_neural_candidates(
+                        &self.gpu,
+                        &mut self.generator,
+                        &self.settings,
+                        &mut rng,
+                        neural,
+                        1,
+                        &[],
+                    )
+                    .into_iter()
+                    .next(),
+                    None => evolve_best_candidate(
+                        &self.gpu,
+                        &mut self.generator,
+                        &self.settings,
+                        &mut rng,
+                    ),
+                };
+                let Some((candidate, _score)) = best else {
                     break;
                 };
                 self.gpu.composite_shape(&candidate);
@@ -1402,6 +1465,15 @@ impl GenerationContext {
 
     /// Handle video frame completion: save current frame, advance to next.
     fn handle_video_frame_complete(&mut self, window: &Window) {
+        // Hand the loaded MobPainter session from frame-0's climber over to
+        // VideoPipeline so pruning, regrowth, and scene-cut refills on all
+        // subsequent keyframes reuse the same DirectML engine with zero extra VRAM.
+        if let (Some(pipeline), Some(neural)) =
+            (self.video_pipeline.as_mut(), self.climber.take_neural())
+        {
+            pipeline.set_neural(Some(neural));
+        }
+
         // After the keyframe has been laid down but before anything about this
         // frame reaches disk, strip shapes that are fully hidden behind later
         // ones and evolve replacements. Hidden mobs in a Minecraft scene are
@@ -1553,7 +1625,7 @@ impl GenerationContext {
                         // After adapting/replacing existing shapes, grow the
                         // population toward max_shapes so new content appearing in
                         // later frames actually gets represented (the frame may have
-                        // started nearly empty — e.g. a black opening frame — and
+                        // started nearly empty - e.g. a black opening frame - and
                         // would otherwise stay frozen at a handful of shapes for the
                         // whole clip).
                         if !self.gpu.control.checkpoint() {
@@ -1620,7 +1692,7 @@ impl GenerationContext {
                 6.0,
                 true,
             );
-            // Still fulfil the pause request — the user asked for a pause and
+            // Still fulfil the pause request - the user asked for a pause and
             // got one, we just had nothing to encode.
             self.gpu
                 .control
@@ -1708,7 +1780,7 @@ impl GenerationContext {
     /// FFmpeg argv for assembling `frame_%05d.png` into `output_mp4`, honoring
     /// `preserve_audio` by muxing the source audio when available. Shared by
     /// the final encode and the pause-time partial encode so the two paths
-    /// stay consistent — same codec, same even-dimension pad, same quality.
+    /// stay consistent - same codec, same even-dimension pad, same quality.
     /// `frame_count` is informational (ffmpeg stops at the last available
     /// numbered frame on its own); callers pass it just so the log line
     /// matches the committed frame count.
@@ -1790,7 +1862,7 @@ impl GenerationContext {
                 output_mp4.display(), total_frames, size_bytes
             );
             println!(
-                "VIDEO READY: {} ({} frames, {} bytes) — file is complete and playable.",
+                "VIDEO READY: {} ({} frames, {} bytes) - file is complete and playable.",
                 output_mp4.display(),
                 total_frames,
                 size_bytes
@@ -1949,9 +2021,14 @@ impl ApplicationHandler for AppHandler {
                     app.screen = Screen::Settings(screen);
                     app.window.set_title("TeekasFigure - Settings");
                 }
-                if app.pending_exit && matches!(&app.screen, Screen::Settings(s) if !s.is_busy()) {
-                    event_loop.exit();
-                    return;
+                if app.pending_exit {
+                    if let Screen::Settings(s) = &app.screen {
+                        if !s.is_busy() {
+                            s.persist_state();
+                            event_loop.exit();
+                            return;
+                        }
+                    }
                 }
                 app.render_frame();
                 // Refresh only the presentation. Evolution stays on the worker.

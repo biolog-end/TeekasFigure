@@ -32,12 +32,12 @@ struct EvalUniforms {
     displacement_weight: f32,
     luma_weight: f32,
     solve_alpha: u32,
-    _pad1: u32,
+    oklab: u32,
 }
 
 // Textures are Rgba8Unorm: these are encoded R'G'B', so this computes
 // BT.709 luma Y', not physical linear-light luminance. All image/video
-// fitness comparisons use this function.
+// fitness comparisons use this function unless `oklab` is set.
 fn color_error(diff: vec3<f32>) -> f32 {
     if uniforms.luma_weight <= 0.0 {
         return dot(diff, diff);
@@ -52,6 +52,36 @@ fn color_error(diff: vec3<f32>) -> f32 {
         + inverse_weight * (cb * cb + cr * cr));
 }
 
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let e = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(e / 12.92, pow((e + 0.055) / 1.055, vec3<f32>(2.4)), e > vec3<f32>(0.04045));
+}
+
+// OKLab (Björn Ottosson, 2020) of an encoded sRGB color.
+fn oklab(rgb: vec3<f32>) -> vec3<f32> {
+    let lin = srgb_to_linear(rgb);
+    let lms = vec3<f32>(
+        dot(vec3<f32>(0.4122214708, 0.5363325363, 0.0514459929), lin),
+        dot(vec3<f32>(0.2119034982, 0.6806995451, 0.1073969566), lin),
+        dot(vec3<f32>(0.0883024619, 0.2817188376, 0.6299787005), lin),
+    );
+    let root = pow(max(lms, vec3<f32>(1.0e-12)), vec3<f32>(1.0 / 3.0));
+    return vec3<f32>(
+        dot(vec3<f32>(0.2104542553, 0.7936177850, -0.0040720468), root),
+        dot(vec3<f32>(1.9779984951, -2.4285922050, 0.4505937099), root),
+        dot(vec3<f32>(0.0259040371, 0.7827717662, -0.8086757660), root),
+    );
+}
+
+// The Y'CbCr branch of color_error with L as luma, doubled: OKLab distances
+// run about half as large for the same colors, and the tolerances on scores
+// keep their meaning.
+fn lab_error(d: vec3<f32>) -> f32 {
+    let inverse_weight = 1.0 / (uniforms.luma_weight + 2.0);
+    return 6.0 * ((uniforms.luma_weight * inverse_weight) * d.x * d.x
+        + inverse_weight * (d.y * d.y + d.z * d.z));
+}
+
 @group(0) @binding(0) var canvas: texture_2d<f32>;
 @group(0) @binding(1) var target_tex: texture_2d<f32>;
 @group(0) @binding(2) var shapes: texture_2d_array<f32>;
@@ -64,6 +94,24 @@ fn color_error(diff: vec3<f32>) -> f32 {
 @group(0) @binding(7) var<storage, read_write> solved: array<vec4<f32>>;
 // Per pixel: how much its error counts (1 = plain error).
 @group(0) @binding(8) var<storage, read> importance: array<f32>;
+// OKLab mode, per pixel: OKLab of the target and lab_error of the canvas
+// against it. Written by prepare_lab before each evaluation.
+@group(0) @binding(9) var<storage, read_write> lab_cache: array<vec4<f32>>;
+
+fn lab_cache_at(px: i32, py: i32) -> vec4<f32> {
+    return lab_cache[u32(py) * uniforms.canvas_width + u32(px)];
+}
+
+@compute @workgroup_size(16, 16)
+fn prepare_lab(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= uniforms.canvas_width || id.y >= uniforms.canvas_height {
+        return;
+    }
+    let p = vec2<i32>(id.xy);
+    let target_lab = oklab(textureLoad(target_tex, p, 0).rgb);
+    let canvas_lab = oklab(textureLoad(canvas, p, 0).rgb);
+    lab_cache[id.y * uniforms.canvas_width + id.x] = vec4<f32>(target_lab, lab_error(canvas_lab - target_lab));
+}
 
 fn importance_at(px: i32, py: i32) -> f32 {
     return importance[u32(py) * uniforms.canvas_width + u32(px)];
@@ -205,10 +253,7 @@ fn eval_mse(
 
             if shape_alpha > 0.0 && !hidden_above(candidate.cover_layer, px, py) {
                 let canvas_pixel = textureLoad(canvas, vec2<i32>(px, py), 0);
-                let target_pixel = textureLoad(target_tex, vec2<i32>(px, py), 0);
 
-                // Current error (canvas vs target, without the shape)
-                let current_error = color_error(canvas_pixel.rgb - target_pixel.rgb);
 
                 // Color: keep the shape's ORIGINAL texture color, or tint the
                 // candidate color by the grayscale luminance (classic mode).
@@ -226,7 +271,17 @@ fn eval_mse(
 
                 // Alpha-blend shape over canvas, then the error against the target.
                 let composited = shape_color * shape_alpha + canvas_pixel.rgb * (1.0 - shape_alpha);
-                let new_error = color_error(composited - target_pixel.rgb);
+                var current_error: f32;
+                var new_error: f32;
+                if uniforms.oklab != 0u {
+                    let cached = lab_cache_at(px, py);
+                    current_error = cached.w;
+                    new_error = lab_error(oklab(composited) - cached.xyz);
+                } else {
+                    let target_pixel = textureLoad(target_tex, vec2<i32>(px, py), 0);
+                    current_error = color_error(canvas_pixel.rgb - target_pixel.rgb);
+                    new_error = color_error(composited - target_pixel.rgb);
+                }
 
                 // Accumulate the IMPROVEMENT (negative = better)
                 thread_error += importance_at(px, py) * (new_error - current_error);
@@ -274,12 +329,14 @@ fn weighted(d: vec3<f32>) -> vec3<f32> {
 var<workgroup> solve_sums: array<vec4<f32>, 256>;
 var<workgroup> solve_canvas: array<vec4<f32>, 256>;
 var<workgroup> solve_residual: array<vec4<f32>, 256>;
+var<workgroup> solve_paint_shared: vec4<f32>;
 
 // Tinted brushes only. Blending is linear in (alpha, alpha·color):
 //   new − T = (C − T) − alpha·m·C + m·L·(alpha·color)
 // so the error is quadratic in them and its minimum has a closed form. Scores
 // each candidate with its best color (and opacity when solve_alpha is set)
-// and writes them to `solved`.
+// and writes them to `solved`. In OKLab the error is not quadratic: the color
+// is solved under the Y'CbCr error and then scored exactly in OKLab.
 @compute @workgroup_size(256)
 fn eval_solve(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -371,23 +428,70 @@ fn eval_solve(
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if thread_idx != 0u {
+    if thread_idx == 0u {
+        let s_canvas = solve_sums[0].x;
+        let cross = solve_sums[0].y;
+        let s_shade = solve_sums[0].z;
+        let p = solve_canvas[0].xyz;
+        let r = solve_residual[0].xyz;
+        var paint = vec4<f32>(candidate.r, candidate.g, candidate.b, candidate.alpha);
+        var score = 0.0;
+        if s_shade > 1.0e-6 {
+            paint = solve_paint(candidate.alpha, s_canvas, cross, s_shade, p, r);
+            score = solved_score(paint.rgb, paint.a, s_canvas, cross, s_shade, weighted(p), weighted(r));
+        }
+        fitness[candidate_idx] = score;
+        solved[candidate_idx] = paint;
+        solve_paint_shared = paint;
+    }
+    if uniforms.oklab == 0u {
         return;
     }
 
-    let s_canvas = solve_sums[0].x;
-    let cross = solve_sums[0].y;
-    let s_shade = solve_sums[0].z;
-    let p = solve_canvas[0].xyz;
-    let r = solve_residual[0].xyz;
-    var paint = vec4<f32>(candidate.r, candidate.g, candidate.b, candidate.alpha);
-    var score = 0.0;
-    if s_shade > 1.0e-6 {
-        paint = solve_paint(candidate.alpha, s_canvas, cross, s_shade, p, r);
-        score = solved_score(paint.rgb, paint.a, s_canvas, cross, s_shade, weighted(p), weighted(r));
+    workgroupBarrier();
+    let paint = solve_paint_shared;
+    var thread_error = 0.0;
+    pixel_idx = i32(thread_idx);
+    while pixel_idx < total_pixels {
+        let px = bb_min_x + pixel_idx % bb_width;
+        let py = bb_min_y + pixel_idx / bb_width;
+        let delta_x = f32(px) + 0.5 - center.x;
+        let delta_y = f32(py) + 0.5 - center.y;
+        let u = (delta_x * inv_cos - delta_y * inv_sin) / shape_size.x + 0.5;
+        let v = (delta_x * inv_sin + delta_y * inv_cos) / shape_size.y + 0.5;
+        if u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 {
+            let texel = textureLoad(
+                shapes,
+                vec2<i32>(
+                    clamp(i32(u * shape_res), 0, i32(uniforms.shape_resolution) - 1),
+                    clamp(i32(v * shape_res), 0, i32(uniforms.shape_resolution) - 1),
+                ),
+                i32(candidate.shape_index),
+                0,
+            );
+            let m = texel.a * paint.a;
+            if m > 0.0 && !hidden_above(candidate.cover_layer, px, py) {
+                let c = textureLoad(canvas, vec2<i32>(px, py), 0).rgb;
+                let cached = lab_cache_at(px, py);
+                let composited = paint.rgb * texel.r * m + c * (1.0 - m);
+                thread_error += importance_at(px, py) * (lab_error(oklab(composited) - cached.xyz) - cached.w);
+            }
+        }
+        pixel_idx += 256;
     }
-    fitness[candidate_idx] = score;
-    solved[candidate_idx] = paint;
+    partial_sums[thread_idx] = thread_error;
+    workgroupBarrier();
+    stride = 128u;
+    while stride > 0u {
+        if thread_idx < stride {
+            partial_sums[thread_idx] += partial_sums[thread_idx + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if thread_idx == 0u {
+        fitness[candidate_idx] = partial_sums[0];
+    }
 }
 
 // Error change of painting `color` at `alpha`, from eval_solve's sums.

@@ -82,11 +82,7 @@ impl BrushVariants {
         if !settings.use_original_colors {
             return None;
         }
-        let luma_weight = if settings.perceptual_scoring {
-            settings.luma_weight
-        } else {
-            0.0
-        };
+        let luma_weight = settings.scoring_luma_weight();
         let mut keys: Vec<String> = Vec::new();
         let mut groups: Vec<Group> = Vec::new();
         let mut group_of = Vec::with_capacity(layers.len());
@@ -158,6 +154,25 @@ impl BrushVariants {
     pub fn random_member(&self, group: usize, rng: &mut impl Rng) -> u32 {
         let members = &self.groups[group].members;
         members[rng.gen_range(0..members.len())]
+    }
+
+    /// Per-brush allowance mask respecting `llama_carpet_colors`, `shulker_colors`,
+    /// and the current dyed-mob budget (`allow_dyed`).
+    pub fn allowed_mask(&self, allow_dyed: bool, num_shapes: usize) -> Vec<bool> {
+        let mut mask = vec![false; num_shapes];
+        for group in &self.groups {
+            let pool = if allow_dyed || !group.counted {
+                &group.members
+            } else {
+                &group.natural
+            };
+            for &idx in pool {
+                if let Some(slot) = mask.get_mut(idx as usize) {
+                    *slot = true;
+                }
+            }
+        }
+        mask
     }
 
     /// True when the shape wears colors other than the mob's own.

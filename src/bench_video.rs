@@ -52,6 +52,9 @@ struct Stage {
     /// BENCH_MODELS: the app's models folder computes every keyframe's map.
     importance: Option<crate::algorithm::importance::ImportanceModel>,
     importance_seconds: f64,
+    /// BENCH_NEURAL=1: MobPainter engine loaded once and shared across frame 0
+    /// (`HillClimber`) and frames 1..N (`VideoPipeline`).
+    pending_neural: Option<crate::algorithm::NeuralProposalModel>,
 }
 
 impl Stage {
@@ -62,6 +65,8 @@ impl Stage {
         settings.num_generations = env_number("BENCH_GENERATIONS", settings.num_generations);
         settings.batch_size = env_number("BENCH_BATCH", settings.batch_size);
         settings.children_per_parent = env_number("BENCH_CHILDREN", settings.children_per_parent);
+        settings.max_texture_size = env_number("BENCH_MAX_TEXTURE", settings.max_texture_size);
+        settings.max_shapes = env_number("BENCH_MAX_SHAPES", settings.max_shapes);
         if let Ok(survival) = std::env::var("BENCH_SURVIVAL") {
             settings.survival_rate = survival.parse().unwrap();
         }
@@ -77,6 +82,10 @@ impl Stage {
         )
         .unwrap();
         let size = (decoder.width, decoder.height);
+        let skip = env_number("BENCH_SKIP_FRAMES", 0);
+        for _ in 0..skip {
+            decoder.next_frame().expect("BENCH_SKIP_FRAMES past end of clip");
+        }
         let frame = decoder.next_frame().expect("first frame");
         let shapes_dir = crate::io::library::shape_root(&base, settings.shape_set.as_deref())
             .join(if settings.use_original_colors {
@@ -99,7 +108,7 @@ impl Stage {
         gpu.solve_colors = grid || (env_number("BENCH_SOLVE", 0) == 1 && !settings.use_original_colors);
         let variants = crate::algorithm::brush_variants::BrushVariants::load(&sources, &shapes, &settings);
         let generator = CandidateGenerator::new(settings.clone(), frame.clone(), size);
-        let luma_weight = if settings.perceptual_scoring { settings.luma_weight } else { 0.0 };
+        let luma_weight = settings.scoring_luma_weight();
         let prior = std::env::var("BENCH_PRIOR_TAU").ok().map(|tau| {
             let floor = std::env::var("BENCH_PRIOR_FLOOR")
                 .ok()
@@ -112,6 +121,32 @@ impl Stage {
             ))
         });
         let similar = crate::bench_image::similar_from_env(&shapes, &settings, luma_weight, &variants);
+        let pending_neural = if env_number("BENCH_NEURAL", 0) == 1 && settings.use_original_colors && !grid {
+            let models_dir = std::env::var("BENCH_MODELS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| base.join("models"));
+            let mut cfg = crate::algorithm::NeuralProposalConfig::default();
+            cfg.top_k_peaks = env_number("BENCH_NEURAL_POS", cfg.top_k_peaks as u32) as usize;
+            cfg.brushes_per_peak =
+                env_number("BENCH_NEURAL_BRUSHES", cfg.brushes_per_peak as u32) as usize;
+            cfg.refine_generations = env_number("BENCH_NEURAL_GENS", cfg.refine_generations);
+            cfg.random_tail = env_number("BENCH_NEURAL_TAIL", cfg.random_tail);
+            cfg.prefer_oklab = settings.oklab_scoring;
+            cfg.max_strokes = env_number("BENCH_NEURAL_STROKES", cfg.max_strokes as u32) as usize;
+            Some(
+                crate::algorithm::NeuralProposalModel::load(
+                    &models_dir,
+                    &models_dir,
+                    size,
+                    &shapes,
+                    settings.shape_resolution,
+                    cfg,
+                )
+                .expect("BENCH_NEURAL=1 failed to load MobPainter models"),
+            )
+        } else {
+            None
+        };
         let mut stage = Self {
             settings,
             decoder,
@@ -130,11 +165,22 @@ impl Stage {
                 crate::algorithm::importance::ImportanceModel::load(&PathBuf::from(dir), size, true).unwrap()
             }),
             importance_seconds: 0.0,
+            pending_neural,
         };
         stage.generator = stage.frame_generator();
         stage.pipeline.use_grid = grid;
-        // BENCH_FLOW=1: shapes ride along with the motion under them.
-        stage.pipeline.use_flow = env_number("BENCH_FLOW", 0) == 1;
+        // Shapes ride along with the motion under them, as in the app;
+        // BENCH_FLOW=0 turns it off.
+        stage.pipeline.use_flow = env_number("BENCH_FLOW", 1) == 1;
+        // NeuFlow from the models folder, as in the app; BENCH_NEUFLOW=0
+        // rides along with block matching.
+        if env_number("BENCH_NEUFLOW", 1) == 1 {
+            let models_dir = std::env::var("BENCH_MODELS").map(PathBuf::from).unwrap_or_else(|_| base.join("models"));
+            stage
+                .pipeline
+                .set_optical_flow(crate::algorithm::optical_flow::OpticalFlow::from_models(&models_dir));
+        }
+        stage.pipeline.set_first_keyframe(&stage.frame, size);
         stage
     }
 
@@ -166,17 +212,14 @@ impl Stage {
     }
 
     fn luma_weight(&self) -> f32 {
-        if self.settings.perceptual_scoring {
-            self.settings.luma_weight
-        } else {
-            0.0
-        }
+        self.settings.scoring_luma_weight()
     }
 
     /// First keyframe: the hill climber fills the canvas.
     fn solve_first_frame(&mut self) {
         let mut climber = HillClimber::new();
         climber.use_grid = self.pipeline.use_grid;
+        climber.set_neural(self.pending_neural.take());
         loop {
             self.pipeline.limit_dyed(&mut self.generator);
             match climber.step(&self.gpu, &mut self.generator, &self.settings) {
@@ -186,6 +229,7 @@ impl Stage {
                 StepResult::Error(message) => panic!("{message}"),
             }
         }
+        self.pipeline.set_neural(climber.take_neural());
     }
 
     /// Decode the next keyframe and make it the target. False at end of clip.
@@ -329,8 +373,12 @@ fn bench_video() {
             usage[shape.params.shape_index as usize] += 1;
         }
         let canvas = crate::io::output::read_canvas_image(&stage.gpu).unwrap();
-        let (rgb, weighted) =
-            crate::bench_image::errors(canvas.as_raw(), &stage.frame, stage.luma_weight());
+        let (rgb, weighted) = crate::bench_image::errors(
+            canvas.as_raw(),
+            &stage.frame,
+            stage.luma_weight(),
+            stage.settings.oklab_scoring,
+        );
         if index > 0 {
             later_seconds += adapt_s + grow_s + prune_s;
             later_errors.push(weighted);

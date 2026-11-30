@@ -57,6 +57,11 @@ pub fn validate(
             "Canvas readback exceeds GPU buffer limits / Холст превышает размер буфера GPU",
         ));
     }
+    if settings.oklab_scoring && pixels * 16 > u64::from(limits.max_storage_buffer_binding_size) {
+        return Err(resource_error(
+            "Canvas too large for OKLab scoring on this GPU / Холст слишком велик для оценки в OKLab на этой GPU",
+        ));
+    }
     if pixels > i32::MAX as u64 {
         return Err(resource_error(
             "Canvas exceeds shader indexing limits / Холст превышает пределы индексации шейдера",
@@ -66,7 +71,8 @@ pub fn validate(
         .saturating_pow(2)
         .saturating_mul(4)
         .saturating_mul(u64::from(layers));
-    let gpu_bytes = shape_bytes.saturating_add(pixels.saturating_mul(12));
+    let per_pixel = if settings.oklab_scoring { 28 } else { 12 };
+    let gpu_bytes = shape_bytes.saturating_add(pixels.saturating_mul(per_pixel));
     if gpu_bytes > gpu_budget {
         return Err(resource_error(&format!("GPU working set needs {} MiB; available safety budget {} MiB (settings + free RAM) / Недостаточно бюджета памяти", gpu_bytes / 1048576, gpu_budget / 1048576)));
     }

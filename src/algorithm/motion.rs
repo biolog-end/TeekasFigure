@@ -1,5 +1,5 @@
-//! Block motion between two keyframes, so a shape can ride along with what
-//! moved under it instead of dying and being searched for anew.
+//! Motion between two keyframes, so a shape can ride along with what moved
+//! under it instead of dying and being searched for anew.
 
 use rayon::prelude::*;
 
@@ -24,14 +24,39 @@ const TEXTURE: f32 = 0.02;
 /// is something that appeared or vanished, not motion.
 const MISMATCH: f32 = 0.6;
 
+/// Cell side of a dense flow, in canvas pixels.
+const DENSE_CELL: u32 = 2;
+
 pub struct Motion {
-    blocks_x: usize,
-    blocks_y: usize,
-    /// Canvas-pixel motion of every block; None where it is unknown.
+    /// Canvas pixels per cell side.
+    cell: u32,
+    cells_x: usize,
+    cells_y: usize,
+    /// Canvas-pixel motion of every cell; None where it is unknown.
     vectors: Vec<Option<[f32; 2]>>,
 }
 
 impl Motion {
+    /// Dense forward flow (x plane, then y plane, canvas pixels per pixel)
+    /// averaged over cells.
+    pub fn dense(size: (u32, u32), flow: &[f32]) -> Self {
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let side = DENSE_CELL as usize;
+        let (cells_x, cells_y) = (w / side, h / side);
+        let vectors = (0..cells_x * cells_y)
+            .into_par_iter()
+            .map(|cell| {
+                let (x0, y0) = (cell % cells_x * side, cell / cells_x * side);
+                let mean = |plane: &[f32]| {
+                    (0..side * side).map(|i| plane[(y0 + i / side) * w + x0 + i % side]).sum::<f32>()
+                        / (side * side) as f32
+                };
+                Some([mean(&flow[..w * h]), mean(&flow[w * h..])])
+            })
+            .collect();
+        Self { cell: DENSE_CELL, cells_x, cells_y, vectors }
+    }
+
     pub fn between(previous: &Luma, next: &Luma) -> Self {
         let (blocks_x, blocks_y) = (previous.width / BLOCK, previous.height / BLOCK);
         let (coarse_previous, coarse_next) = (previous.halved(), next.halved());
@@ -51,25 +76,21 @@ impl Motion {
                 (residual <= MISMATCH * contrast).then(|| [shift[0] as f32 * 2.0, shift[1] as f32 * 2.0])
             })
             .collect();
-        Self { blocks_x, blocks_y, vectors }
+        Self { cell: CANVAS_BLOCK, cells_x: blocks_x, cells_y: blocks_y, vectors }
     }
 
-    /// Median motion of the known blocks under the shape's opaque pixels, or
-    /// of the block under its center when it covers no block center.
+    /// Median motion of the known cells under the shape's opaque pixels, or
+    /// of the cell under its center when it covers no cell center.
     pub fn under(&self, shape: &CandidateParams, mask: &AlphaMask) -> Option<[f32; 2]> {
         let mut moves = Vec::new();
-        for_each_opaque_pixel(
-            shape,
-            mask,
-            CANVAS_BLOCK,
-            (self.blocks_x as i32, self.blocks_y as i32),
-            |block| moves.extend(self.vectors[block]),
-        );
+        for_each_opaque_pixel(shape, mask, self.cell, (self.cells_x as i32, self.cells_y as i32), |cell| {
+            moves.extend(self.vectors[cell])
+        });
         if moves.is_empty() {
-            let bx = (shape.x / CANVAS_BLOCK as f32) as usize;
-            let by = (shape.y / CANVAS_BLOCK as f32) as usize;
-            if bx < self.blocks_x && by < self.blocks_y {
-                moves.extend(self.vectors[by * self.blocks_x + bx]);
+            let cx = (shape.x / self.cell as f32) as usize;
+            let cy = (shape.y / self.cell as f32) as usize;
+            if cx < self.cells_x && cy < self.cells_y {
+                moves.extend(self.vectors[cy * self.cells_x + cx]);
             }
         }
         if moves.is_empty() {
@@ -171,5 +192,32 @@ mod tests {
         let flat = Luma::from_rgba(&vec![128; (size.0 * size.1 * 4) as usize], size);
         assert!(Motion::between(&flat, &flat).under(&shape, &mask).is_none());
     }
-}
 
+    #[test]
+    fn dense_flow_moves_a_shape_by_the_median_under_its_opaque_pixels() {
+        let (w, h) = (64usize, 48usize);
+        // Most of the sprite's box moves the other way, but only under its
+        // transparent left part.
+        let mut flow = vec![0.0; 2 * w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = if x < 32 { (-9.0, 7.0) } else { (4.0, -2.0) };
+                flow[y * w + x] = dx;
+                flow[w * h + y * w + x] = dy;
+            }
+        }
+        let motion = Motion::dense((w as u32, h as u32), &flow);
+        assert_eq!(motion.vectors.len(), (w / 2) * (h / 2));
+        let side = 16;
+        let alpha = (0..side * side).map(|i| if i % side < 10 { 0 } else { 255 }).collect();
+        let mask = AlphaMask { side: side as u32, alpha };
+        let shape = CandidateParams {
+            x: 30.0,
+            y: 24.0,
+            scale: 1.5,
+            scale_y: 1.5,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        assert_eq!(motion.under(&shape, &mask), Some([4.0, -2.0]));
+    }
+}

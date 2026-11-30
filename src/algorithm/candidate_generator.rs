@@ -86,6 +86,20 @@ impl CandidateGenerator {
         self.importance = importance;
     }
 
+    /// Pixel importance weight at canvas coordinate `(x, y)` (defaults to `1.0`).
+    pub fn importance_at(&self, x: u32, y: u32) -> f32 {
+        let Some(imp) = &self.importance else {
+            return 1.0;
+        };
+        let (w, h) = (self.target_width, self.target_height);
+        if w == 0 || h == 0 {
+            return 1.0;
+        }
+        let cx = x.min(w - 1) as usize;
+        let cy = y.min(h - 1) as usize;
+        imp.get(cy * w as usize + cx).copied().unwrap_or(1.0)
+    }
+
     pub fn set_similar(&mut self, similar: Option<std::sync::Arc<Vec<Vec<u32>>>>) {
         self.similar = similar;
     }
@@ -224,6 +238,14 @@ impl CandidateGenerator {
     /// RGBA8 pixels of the target frame.
     pub fn target_pixels(&self) -> &[u8] {
         &self.target_pixels
+    }
+
+    /// Per-brush allowance mask reflecting variant toggles and `max_dyed_share` room.
+    pub fn allowed_brush_mask(&self, num_shapes: usize) -> Vec<bool> {
+        match &self.variants {
+            Some(variants) => variants.allowed_mask(self.dyed_room > 0, num_shapes),
+            None => vec![true; num_shapes],
+        }
     }
 
     /// Generate a batch of candidate shape placements.

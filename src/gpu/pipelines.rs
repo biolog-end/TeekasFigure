@@ -8,6 +8,8 @@ pub struct MsePipeline {
     pub pipeline: wgpu::ComputePipeline,
     /// `eval_solve`: scores tinted brushes with their best color.
     pub solve_pipeline: wgpu::ComputePipeline,
+    /// `prepare_lab`: per-pixel OKLab cache for the OKLab scoring mode.
+    pub lab_pipeline: wgpu::ComputePipeline,
     pub bind_group_layout: wgpu::BindGroupLayout,
 }
 
@@ -15,12 +17,12 @@ impl MsePipeline {
     /// Create the MSE evaluation compute pipeline.
     ///
     /// # Bind Group Layout (group 0):
-    /// - binding 0: texture_2d<f32> (canvas) — compute stage
-    /// - binding 1: texture_2d<f32> (target) — compute stage
-    /// - binding 2: texture_2d_array<f32> (shapes) — compute stage
-    /// - binding 3: storage buffer read (candidates) — compute stage
-    /// - binding 4: storage buffer read_write (fitness) — compute stage
-    /// - binding 5: uniform buffer (EvalUniforms) — compute stage
+    /// - binding 0: texture_2d<f32> (canvas) - compute stage
+    /// - binding 1: texture_2d<f32> (target) - compute stage
+    /// - binding 2: texture_2d_array<f32> (shapes) - compute stage
+    /// - binding 3: storage buffer read (candidates) - compute stage
+    /// - binding 4: storage buffer read_write (fitness) - compute stage
+    /// - binding 5: uniform buffer (EvalUniforms) - compute stage
     pub fn new(device: &wgpu::Device) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("MSE Bind Group Layout"),
@@ -124,6 +126,17 @@ impl MsePipeline {
                     },
                     count: None,
                 },
+                // binding 9: per-pixel OKLab cache (read_write)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -156,10 +169,19 @@ impl MsePipeline {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let lab_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("MSE OKLab Cache Pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("prepare_lab"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
 
         Self {
             pipeline,
             solve_pipeline,
+            lab_pipeline,
             bind_group_layout,
         }
     }
@@ -210,6 +232,10 @@ impl MsePipeline {
                     binding: 8,
                     resource: gpu.importance_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: gpu.lab_buffer.as_entire_binding(),
+                },
             ],
         })
     }
@@ -230,9 +256,9 @@ impl CompositePipeline {
     /// Alpha blending is enabled so the shape is composited onto the existing canvas.
     ///
     /// # Bind Group Layout (group 0):
-    /// - binding 0: texture_2d_array<f32> (shapes) — fragment stage
-    /// - binding 1: sampler (filtering) — fragment stage
-    /// - binding 2: uniform buffer (CandidateParams) — vertex + fragment stages
+    /// - binding 0: texture_2d_array<f32> (shapes) - fragment stage
+    /// - binding 1: sampler (filtering) - fragment stage
+    /// - binding 2: uniform buffer (CandidateParams) - vertex + fragment stages
     pub fn new(device: &wgpu::Device) -> Self {
         // Create bind group layout
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -294,7 +320,7 @@ impl CompositePipeline {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[], // No vertex buffers — positions generated from vertex_index
+                buffers: &[], // No vertex buffers - positions generated from vertex_index
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             primitive: wgpu::PrimitiveState {
