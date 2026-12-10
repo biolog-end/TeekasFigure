@@ -1,5 +1,8 @@
 import importlib.util
 import json
+import math
+import struct
+import zlib
 import re
 import tempfile
 import unittest
@@ -38,6 +41,52 @@ class DatapackTests(unittest.TestCase):
         (self.scene / "frames.jsonl").write_text("".join(json.dumps({"frame_index": i,
             "time_seconds": i / fps, "shapes": shapes}) + "\n" for i, shapes in enumerate(self.frames)), encoding="utf-8")
         (self.scene / "minecraft_mapping.json").write_text(json.dumps(self.mapping, ensure_ascii=False), encoding="utf-8")
+
+    def save_bin(self):
+        """The same frames as schema 2, the way the app writes frames.bin."""
+        manifest = json.loads((self.scene / "scene.json").read_text(encoding="utf-8"))
+        manifest.update(schema_version=2, frames_file="frames.bin")
+        (self.scene / "scene.json").write_text(json.dumps(manifest), encoding="utf-8")
+        data = bytearray(mc.BIN_HEADER)
+        for index, shapes in enumerate(self.frames):
+            raw = struct.pack("<QI", index, len(shapes))
+            for s in shapes:
+                rot = round(s["rotation_radians"] % math.tau / math.tau * 65536) & 0xFFFF
+                raw += mc.BIN_SHAPE.pack(s["id"], s["brush_index"], 1, round(s["center_px"][0] * 64),
+                                         round(s["center_px"][1] * 64), round(s["size_px"][0] * 64),
+                                         round(s["size_px"][1] * 64), rot, round(s["opacity"] * 255),
+                                         bytes(3), bytes(3), 0, 1000, 1000)
+            record = zlib.compress(raw)
+            data += struct.pack("<I", len(record)) + record
+        (self.scene / "frames.jsonl").unlink()
+        (self.scene / "frames.bin").write_bytes(bytes(data))
+
+    def test_binary_scene_builds_the_same_pack(self):
+        self.frames = [[shape(42), shape(7, rotation=math.pi / 2)], [shape(7, x=32.25)], [shape(7, x=32), shape(99, 1)]]
+        self.save()
+        def files(root):
+            return {str(p.relative_to(root)).replace(self.namespace, "NS"): p.read_text(encoding="utf-8").replace(self.namespace, "NS")
+                    for p in root.rglob("*.mcfunction")}
+        expected = files(self.build())
+        self.save_bin()
+        self.output = Path(self.tmp.name) / "pack_bin"
+        actual = files(self.build())
+        self.assertTrue(expected)
+        self.assertEqual(expected, actual)
+
+    def test_binary_two_tone_shapes_carry_dyes(self):
+        self.save()
+        self.save_bin()
+        data = (self.scene / "frames.bin").read_bytes()
+        manifest = json.loads((self.scene / "scene.json").read_text(encoding="utf-8"))
+        raw = struct.pack("<QI", 0, 1) + mc.BIN_SHAPE.pack(5, 0, 2, 1024, 1024, 1024, 1024, 0, 255,
+                                                           bytes.fromhex("F9801D"), bytes.fromhex("1D1D21"), 0, 1000, 1000)
+        record = zlib.compress(raw)
+        (self.scene / "frames.bin").write_bytes(mc.BIN_HEADER + struct.pack("<I", len(record)) + record + data[8:])
+        manifest["frame_count"] = 1
+        frames = list(mc.read_frames(self.scene, manifest))
+        self.assertEqual(frames[0]["shapes"][0]["dyes"], [1, 15])
+        self.assertEqual(frames[0]["shapes"][0]["center_px"], [16.0, 16.0])
 
     def build(self, *flags):
         args = mc.parser().parse_args([str(self.scene), "--output", str(self.output), *flags])

@@ -217,7 +217,9 @@ def select_peak_differentiable(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Stage 3 Differentiable Multi-Step Fine-Tuning for MobPainter.")
-    p.add_argument("--data-dir", type=Path, required=True, help="Directory containing Stage 2 train/val shards")
+    p.add_argument(
+        "--data-dir", type=Path, nargs="+", required=True, help="Directories containing Stage 2 train/val shards"
+    )
     p.add_argument("--mob-dir", type=Path, default=DEFAULT_MOB_EXPORT_DIR)
     p.add_argument("--init-ckpt", type=Path, required=True, help="Stage 2 checkpoint to initialize & anchor")
     p.add_argument("--resume", type=Path, default=None, help="Stage 3 checkpoint to resume")
@@ -242,11 +244,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--variety-weight", type=float, default=0.20, help="Anti-giant-fill & brush diversity weight")
     p.add_argument("--scale-soft-cap", type=float, default=2.0, help="Soft penalty threshold for large strokes")
     p.add_argument("--detach-rollout", action="store_true", help="Detach canvas between rollout steps (lower VRAM)")
+    p.add_argument("--num-workers", type=int, default=0, help="Training loader workers (decode PNG canvases)")
     p.add_argument("--log-every", type=int, default=25)
     p.add_argument("--val-every", type=int, default=250)
     p.add_argument("--save-every", type=int, default=1000)
     p.add_argument("--max-val-batches", type=int, default=12)
     p.add_argument("--oklab", action="store_true", help="Fine-tune with exact OKLab perceptual error")
+    p.add_argument(
+        "--metric-input",
+        action="store_true",
+        help="One model for both metrics: each shard's metric scores its batches and feeds a flag plane",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--export-onnx", action="store_true")
     return p.parse_args()
@@ -262,7 +270,7 @@ def _infinite_loader(loader: DataLoader) -> Iterator[SyntheticBatch]:
 def evaluate_stage3_rollout(
     model: MobPainter,
     brush_set: BrushSet,
-    dye_solver: TwoToneDyeSolver,
+    dye_solvers: Dict[bool, TwoToneDyeSolver],
     val_loader: DataLoader,
     *,
     rollout_steps: int,
@@ -271,15 +279,17 @@ def evaluate_stage3_rollout(
     use_oklab: bool,
     device: torch.device,
 ) -> Dict[str, float]:
-    """Evaluate greedy multi-step painting quality with exact u8 quantization (`composite.wgsl`)."""
+    """Evaluate greedy multi-step painting quality with exact u8 quantization (`composite.wgsl`).
+
+    A model with a metric input scores each batch in that batch's metric, others in `use_oklab`."""
     was_training = model.training
     model.eval()
 
     textures = brush_set.textures.to(device)
     brush_z = model.encode_brushes(brush_set.encoder_textures.to(device))
 
-    total_init_e = 0.0
-    total_final_e = 0.0
+    init_e_by_metric: Dict[bool, float] = {}
+    final_e_by_metric: Dict[bool, float] = {}
     step1_de_sum = 0.0
     improved_cnt = 0
     total_strokes = 0
@@ -295,20 +305,23 @@ def evaluate_stage3_rollout(
         canvas = vb.canvas.float()
         B, _, H, W = target.shape
         n_samples += B
+        oklab = vb.oklab if model.cfg.metric_input else use_oklab
 
-        init_e = pixel_error(canvas, target, luma_weight=luma_weight, use_oklab=use_oklab).sum(dim=(1, 2, 3))
-        total_init_e += float(init_e.sum().item())
+        init_e = pixel_error(canvas, target, luma_weight=luma_weight, use_oklab=oklab).sum(dim=(1, 2, 3))
+        init_e_by_metric[oklab] = init_e_by_metric.get(oklab, 0.0) + float(init_e.sum().item())
         cur_e = init_e
 
         for r in range(rollout_steps):
-            x_in = build_proposal_input(target, canvas, luma_weight=luma_weight, use_oklab=use_oklab)
+            x_in = build_proposal_input(
+                target, canvas, luma_weight=luma_weight, use_oklab=oklab, metric_plane=model.cfg.metric_input
+            )
             gain, geom, query = model.canvas_net(x_in)
             _, x, y, sc, rot, sel_q = select_peak_differentiable(
                 model, gain, geom, query, canvas_size=(H, W), explore_top_k=1, nms_kernel=3
             )
             logits = model.match_brushes(sel_q, brush_z)
             shape_idx = logits.argmax(dim=-1)
-            mode, body_rgb, pat_rgb = dye_solver.solve(target, shape_idx, x, y, sc, rot)
+            mode, body_rgb, pat_rgb = dye_solvers[oklab].solve(target, shape_idx, x, y, sc, rot)
 
             new_canvas = composite_shape(
                 canvas_rgb=canvas,
@@ -323,7 +336,7 @@ def evaluate_stage3_rollout(
                 sampling="bilinear",
                 quantize_u8=True,
             )
-            new_e = pixel_error(new_canvas, target, luma_weight=luma_weight, use_oklab=use_oklab).sum(dim=(1, 2, 3))
+            new_e = pixel_error(new_canvas, target, luma_weight=luma_weight, use_oklab=oklab).sum(dim=(1, 2, 3))
             de = new_e - cur_e
             if r == 0:
                 step1_de_sum += float((-de).sum().item())
@@ -335,19 +348,30 @@ def evaluate_stage3_rollout(
             canvas = new_canvas
             cur_e = new_e
 
-        total_final_e += float(cur_e.sum().item())
+        final_e_by_metric[oklab] = final_e_by_metric.get(oklab, 0.0) + float(cur_e.sum().item())
 
     if was_training:
         model.train()
 
-    reduction_pct = (total_init_e - total_final_e) / max(total_init_e, 1.0e-6)
-    return {
+    per_metric_red = {
+        m: (init_e_by_metric[m] - final_e_by_metric[m]) / max(init_e_by_metric[m], 1.0e-6)
+        for m in init_e_by_metric
+    }
+    reduction_pct = (
+        sum(per_metric_red.values()) / float(len(per_metric_red)) if per_metric_red else 0.0
+    )
+    out = {
         "val_rollout_dE_pct": float(reduction_pct),
         "val_step1_gain": float(step1_de_sum / max(1, n_samples)),
         "val_improved_frac": float(improved_cnt / max(1, total_strokes)),
         "val_mean_scale": float(scale_sum / max(1, total_strokes)),
         "val_unique_brushes": float(len(unique_brushes)),
     }
+    if False in per_metric_red:
+        out["val_bt709_dE_pct"] = float(per_metric_red[False])
+    if True in per_metric_red:
+        out["val_oklab_dE_pct"] = float(per_metric_red[True])
+    return out
 
 
 def main() -> None:
@@ -359,7 +383,11 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     args.out.mkdir(parents=True, exist_ok=True)
 
-    cfg = MobPainterConfig(mob_export_dir=args.mob_dir, oklab_scoring=args.oklab)
+    cfg = MobPainterConfig(
+        mob_export_dir=args.mob_dir, oklab_scoring=args.oklab, in_channels=11 if args.metric_input else 10
+    )
+    # Without a metric input every batch is scored in the one metric of the run.
+    metric_of = (lambda b: b.oklab) if cfg.metric_input else (lambda b: cfg.oklab_scoring)
     brush_set = load_brush_set(
         args.mob_dir,
         shape_resolution=cfg.shape_resolution,
@@ -369,25 +397,27 @@ def main() -> None:
     N = brush_set.num_brushes
     S = cfg.shape_resolution
     textures_flat = brush_set.textures.float().reshape(N, 4 * S * S).contiguous()
-    dye_solver = TwoToneDyeSolver(
-        brush_set, luma_weight=cfg.luma_weight, device=device, use_oklab=cfg.oklab_scoring
-    )
+    dye_solvers = {
+        oklab: TwoToneDyeSolver(brush_set, luma_weight=cfg.luma_weight, device=device, use_oklab=oklab)
+        for oklab in ((False, True) if cfg.metric_input else (cfg.oklab_scoring,))
+    }
 
     train_ds = TeacherShardDataset(args.data_dir, split="train", augment_rot90=True)
     val_ds = TeacherShardDataset(args.data_dir, split="val", augment_rot90=False)
     train_loader = DataLoader(
         train_ds,
         batch_sampler=AspectBucketBatchSampler(
-            train_ds.shapes, batch_size=args.batch_size, shuffle=True, seed=args.seed
+            train_ds.shapes, batch_size=args.batch_size, shuffle=True, seed=args.seed, groups=train_ds.metrics
         ),
         collate_fn=collate_teacher_batch,
-        num_workers=0,
+        num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
+        persistent_workers=(args.num_workers > 0),
     )
     val_loader = DataLoader(
         val_ds,
         batch_sampler=AspectBucketBatchSampler(
-            val_ds.shapes, batch_size=args.batch_size, shuffle=False, seed=args.seed
+            val_ds.shapes, batch_size=args.batch_size, shuffle=False, seed=args.seed, groups=val_ds.metrics
         ),
         collate_fn=collate_teacher_batch,
         num_workers=0,
@@ -395,8 +425,8 @@ def main() -> None:
     )
 
     model = MobPainter(cfg).to(device)
-    init_ckpt = torch.load(args.init_ckpt, map_location=device)
-    model.load_state_dict(init_ckpt["model"])
+    init_ckpt = torch.load(args.init_ckpt, map_location=device, weights_only=True)
+    model.load_weights(init_ckpt["model"])
     print(f"Loaded Stage 2 base checkpoint from {args.init_ckpt} (step={init_ckpt.get('step', '?')})")
 
     # Frozen Stage 2 reference copy for dense trust-region anchor regularization
@@ -476,8 +506,9 @@ def main() -> None:
         loss_variety_acc = torch.zeros((), device=device)
         loss_anchor_acc = torch.zeros((), device=device)
 
+        oklab = metric_of(batch)
         init_err_total = pixel_error(
-            canvas, target, luma_weight=cfg.luma_weight, use_oklab=cfg.oklab_scoring
+            canvas, target, luma_weight=cfg.luma_weight, use_oklab=oklab
         ).sum(dim=(1, 2, 3))
         cur_err_total = init_err_total
         improved_step_frac = 0.0
@@ -485,7 +516,7 @@ def main() -> None:
 
         for r in range(args.rollout_steps):
             x_in = build_proposal_input(
-                target, canvas, luma_weight=cfg.luma_weight, use_oklab=cfg.oklab_scoring
+                target, canvas, luma_weight=cfg.luma_weight, use_oklab=oklab, metric_plane=cfg.metric_input
             )
             with torch.cuda.amp.autocast(enabled=use_amp, dtype=amp_dtype):
                 gain, geom, query = model.canvas_net(x_in)
@@ -528,7 +559,7 @@ def main() -> None:
             sel_rgba = torch.matmul(y_st, textures_flat).view(B, 4, S, S)
 
             # Analytical 16x16 vanilla dye selection for two-tone tropical fish (detached dye RGB)
-            mode, body_rgb, pat_rgb = dye_solver.solve(target, idx_hard, x, y, sc, rot)
+            mode, body_rgb, pat_rgb = dye_solvers[oklab].solve(target, idx_hard, x, y, sc, rot)
 
             new_canvas = composite_shape(
                 canvas_rgb=canvas,
@@ -545,7 +576,7 @@ def main() -> None:
             )
 
             new_err_map = pixel_error(
-                new_canvas, target, luma_weight=cfg.luma_weight, use_oklab=cfg.oklab_scoring
+                new_canvas, target, luma_weight=cfg.luma_weight, use_oklab=oklab
             )
             new_err_total = new_err_map.sum(dim=(1, 2, 3))
             delta_e = new_err_total - cur_err_total.detach()  # Negative = improvement!
@@ -647,7 +678,7 @@ def main() -> None:
             val_m = evaluate_stage3_rollout(
                 model,
                 brush_set,
-                dye_solver,
+                dye_solvers,
                 val_loader,
                 rollout_steps=args.val_rollout_steps,
                 max_batches=args.max_val_batches,
@@ -655,9 +686,15 @@ def main() -> None:
                 use_oklab=cfg.oklab_scoring,
                 device=device,
             )
+            metric_tag = ""
+            if "val_bt709_dE_pct" in val_m and "val_oklab_dE_pct" in val_m:
+                metric_tag = (
+                    f" [bt709={val_m['val_bt709_dE_pct']*100:.2f}% "
+                    f"oklab={val_m['val_oklab_dE_pct']*100:.2f}%]"
+                )
             print(
                 f"  [VAL step {step_num:5d}] {args.val_rollout_steps}-stroke dE_red="
-                f"{val_m['val_rollout_dE_pct']*100:.2f}% | step1_gain={val_m['val_step1_gain']:.1f} | "
+                f"{val_m['val_rollout_dE_pct']*100:.2f}%{metric_tag} | step1_gain={val_m['val_step1_gain']:.1f} | "
                 f"imp={val_m['val_improved_frac']*100:.0f}% | "
                 f"mean_sc={val_m['val_mean_scale']:.2f} | uniq_brushes={int(val_m['val_unique_brushes'])}"
             )

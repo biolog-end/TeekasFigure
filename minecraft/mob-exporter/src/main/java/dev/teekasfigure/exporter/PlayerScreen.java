@@ -20,7 +20,6 @@ import net.minecraft.text.Text;
 
 public final class PlayerScreen extends Screen {
     private final Screen parent;
-    private TextFieldWidget budget;
     private TextFieldWidget pathField;
     private ButtonWidget chooseButton;
     private ButtonWidget startButton;
@@ -37,30 +36,19 @@ public final class PlayerScreen extends Screen {
     private CompletableFuture<Path> choosing;
     private boolean recordingRequested;
     private String chosenPath = "";
-    private String mobBudget = "256";
     private int left;
     private int top;
     private int panelWidth;
-    private static Path lastScene;
-    private static boolean nextPerspectiveCompensated;
-    boolean clearOthers;
-    double sceneScale = 1.0;
 
     public PlayerScreen(Screen parent) {
         super(UiText.text("teekasfigure.player.title"));
         this.parent = parent;
-        if (lastScene != null) {
-            this.chosenPath = lastScene.toString();
-        }
+        this.chosenPath = PlayerSettings.lastScene();
     }
 
     protected void init() {
         if (this.pathField != null) {
             this.chosenPath = this.pathField.getText();
-        }
-
-        if (this.budget != null) {
-            this.mobBudget = this.budget.getText();
         }
 
         this.panelWidth = Math.min(360, this.width - 24);
@@ -75,13 +63,9 @@ public final class PlayerScreen extends Screen {
                 .dimensions(this.left + this.panelWidth - 90, this.top + 18, 90, 20)
                 .build()
         );
-        this.budget = new TextFieldWidget(this.textRenderer, this.left + this.panelWidth - 88, this.top + 46, 88, 20, UiText.text("teekasfigure.player.budget"));
-        this.budget.setMaxLength(19);
-        this.budget.setText(this.mobBudget);
-        this.addDrawableChild(this.budget);
         this.optionsButton = (ButtonWidget)this.addDrawableChild(
             ButtonWidget.builder(UiText.text("teekasfigure.player.options"), b -> this.client.setScreen(new PlayerOptionsScreen(this)))
-                .dimensions(this.left + 92, this.top + 46, this.panelWidth - 190, 20)
+                .dimensions(this.left, this.top + 46, this.panelWidth, 20)
                 .build()
         );
         int half = (this.panelWidth - 6) / 2;
@@ -107,8 +91,8 @@ public final class PlayerScreen extends Screen {
             if (OrthoCamera.active()) {
                 OrthoCamera.enabled = !OrthoCamera.enabled;
             } else {
-                nextPerspectiveCompensated = !nextPerspectiveCompensated;
-                OrthoCamera.enabled = !nextPerspectiveCompensated;
+                PlayerSettings.setPerspective(!PlayerSettings.perspective());
+                OrthoCamera.enabled = !PlayerSettings.perspective();
             }
 
             this.updateButtons();
@@ -156,7 +140,8 @@ public final class PlayerScreen extends Screen {
     private void choose() {
         if (this.loading == null && this.choosing == null) {
             String title = UiText.text("teekasfigure.player.choose_title").getString();
-            Path initial = lastScene == null ? this.client.runDirectory.toPath().resolve("scene.json") : lastScene;
+            String last = PlayerSettings.lastScene();
+            Path initial = last.isEmpty() ? this.client.runDirectory.toPath().resolve("scene.json") : Path.of(last);
             this.choosing = CompletableFuture.supplyAsync(() -> DesktopIntegration.chooseScene(title, initial));
             this.message = Text.empty();
             this.updateButtons();
@@ -183,17 +168,6 @@ public final class PlayerScreen extends Screen {
                         return;
                     }
 
-                    long limit;
-                    try {
-                        limit = Long.parseLong(this.budget.getText().strip());
-                        if (limit <= 0L) {
-                            throw new NumberFormatException();
-                        }
-                    } catch (NumberFormatException var10) {
-                        this.message = UiText.text("teekasfigure.player.invalid_budget");
-                        return;
-                    }
-
                     if (record) {
                         try {
                             VideoRecorder.checkFfmpeg();
@@ -203,16 +177,18 @@ public final class PlayerScreen extends Screen {
                         }
                     }
 
-                    lastScene = path;
+                    PlayerSettings.setLastScene(path);
                     this.recordingRequested = record;
                     this.cancelled = new AtomicBoolean();
                     this.progress.set(0);
-                    double requestedScale = this.sceneScale;
-                    boolean compensated = nextPerspectiveCompensated;
+                    double requestedScale = PlayerSettings.sceneScale();
+                    boolean compensated = PlayerSettings.perspective();
                     double[] framing = this.cameraFraming();
                     this.loading = CompletableFuture.supplyAsync(() -> {
                         try {
-                            return new SceneTimeline(path, limit, this.cancelled, this.progress, requestedScale, compensated, framing[0], framing[1]);
+                            return new SceneTimeline(
+                                path, Long.MAX_VALUE, this.cancelled, this.progress, requestedScale, compensated, framing[0], framing[1]
+                            );
                         } catch (Exception var10x) {
                             throw new CompletionException(var10x);
                         }
@@ -250,7 +226,7 @@ public final class PlayerScreen extends Screen {
                 Path path = this.choosing.join();
                 if (path != null) {
                     this.pathField.setText(path.toString());
-                    lastScene = path;
+                    PlayerSettings.setLastScene(path);
                     this.message = UiText.text("teekasfigure.player.selected");
                 }
             } catch (Exception var6) {
@@ -267,7 +243,8 @@ public final class PlayerScreen extends Screen {
                 if (server != null && this.client.player != null && !this.cancelled.get()) {
                     OrthoCamera.enabled = !scene.perspectiveCompensated;
                     UUID owner = this.client.player.getUuid();
-                    boolean cleanup = this.clearOthers;
+                    boolean cleanup = PlayerSettings.clearOthers();
+                    boolean loop = PlayerSettings.loop();
                     double[] framing = this.cameraFraming();
                     boolean rec = this.recordingRequested;
                     if (rec) {
@@ -277,7 +254,7 @@ public final class PlayerScreen extends Screen {
                     }
                     PlaybackWatchdog.arm(this.client.runDirectory.toPath());
                     server.execute(() -> {
-                        WorldVideoPlayer.start(server, owner, scene, cleanup, framing[0], framing[1]);
+                        WorldVideoPlayer.start(server, owner, scene, cleanup, framing[0], framing[1], loop);
                         if (rec) {
                             WorldVideoPlayer.pause(server);
                         }
@@ -318,14 +295,16 @@ public final class PlayerScreen extends Screen {
                 UiText.text(
                     active
                         ? (OrthoCamera.enabled ? "teekasfigure.player.camera_ortho" : "teekasfigure.player.camera_perspective")
-                        : (nextPerspectiveCompensated ? "teekasfigure.player.perspective" : "teekasfigure.player.ortho")
+                        : (PlayerSettings.perspective() ? "teekasfigure.player.perspective" : "teekasfigure.player.ortho")
                 )
             );
     }
 
     public void filesDragged(List<Path> paths) {
         if (!paths.isEmpty() && this.loading == null && this.choosing == null) {
-            this.pathField.setText(DesktopIntegration.normalizeScene(paths.getFirst()).toString());
+            Path path = DesktopIntegration.normalizeScene(paths.getFirst());
+            this.pathField.setText(path.toString());
+            PlayerSettings.setLastScene(path);
             this.message = UiText.text("teekasfigure.player.selected");
         }
     }
@@ -338,7 +317,6 @@ public final class PlayerScreen extends Screen {
         super.render(context, mouseX, mouseY, delta);
         context.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, this.top - 18, 16777215);
         context.drawTextWithShadow(this.textRenderer, UiText.text("teekasfigure.player.path"), this.left, this.top + 5, 16777215);
-        context.drawTextWithShadow(this.textRenderer, UiText.text("teekasfigure.player.budget"), this.left, this.top + 52, 16777215);
         WorldVideoPlayer.Status status = WorldVideoPlayer.status;
         Text state = this.loading != null
             ? UiText.text("teekasfigure.player.checking", this.progress.get())

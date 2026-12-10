@@ -113,3 +113,31 @@ fn filenames_cannot_escape_capture_package() {
     assert!(read_mapping(&p.join("external")).is_err());
     fs::remove_dir_all(p).unwrap();
 }
+
+#[test]
+fn detect_mob_set_recognizes_top_front_and_rejects_mixed_or_plain_sets() {
+    let p = fixture();
+    let ext = p.join("external");
+    assert_eq!(detect_mob_set(&ext), Some(MobView::Top));
+
+    let mut front = read_mapping(&ext).unwrap();
+    front["view"] = json!("front");
+    fs::write(ext.join("mob_mapping.json"), serde_json::to_vec(&front).unwrap()).unwrap();
+    assert_eq!(detect_mob_set(&ext), Some(MobView::Front));
+
+    // Adding an unmapped image turns it into a non-mob custom set.
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+        .save(ext.join("raw_shapes/custom_cat.png"))
+        .unwrap();
+    assert_eq!(detect_mob_set(&ext), None);
+
+    // Without mob_mapping.json it is not a mob set.
+    let plain = p.join("plain");
+    fs::create_dir_all(plain.join("raw_shapes")).unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]))
+        .save(plain.join("raw_shapes/circle.png"))
+        .unwrap();
+    assert_eq!(detect_mob_set(&plain), None);
+
+    fs::remove_dir_all(p).unwrap();
+}

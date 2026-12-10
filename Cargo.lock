@@ -1115,6 +1115,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "env_logger",
+ "flate2",
  "image",
  "log",
  "ort",

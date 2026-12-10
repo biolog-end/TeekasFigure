@@ -80,6 +80,12 @@ impl HillClimber {
         self.neural.as_mut()
     }
 
+    /// Runners-up of the last MobPainter search still waiting to be placed.
+    #[cfg(test)]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Execute one evolutionary cycle to find and place the best shape.
     ///
     /// Returns Accepted if a shape was placed, Rejected if no improvement found,
@@ -596,6 +602,7 @@ pub fn mutate_candidate(
         child.use_original_color = if settings.use_original_colors { 1.0 } else { 0.0 };
         child.pattern_color = 0;
     }
+    settings.keep_proportions(&mut child);
     child
 }
 

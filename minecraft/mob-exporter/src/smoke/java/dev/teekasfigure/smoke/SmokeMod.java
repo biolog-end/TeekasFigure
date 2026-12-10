@@ -179,19 +179,17 @@ public final class SmokeMod implements ClientModInitializer {
         Path folder=manifest.getParent();
         var brushes=new HashMap<Integer,JsonObject>();
         for(var row:JsonParser.parseString(Files.readString(folder.resolve("minecraft_mapping.json"))).getAsJsonArray())brushes.put(row.getAsJsonObject().get("brush_index").getAsInt(),row.getAsJsonObject());
-        var frame=JsonParser.parseString(Files.readAllLines(folder.resolve("frames.jsonl")).get((int)line)).getAsJsonObject();
         var looks=new TreeMap<String,Integer>();
         var fresh=new HashMap<String,String>();
-        for(var element:frame.getAsJsonArray("shapes")){
-            var shape=element.getAsJsonObject();var brush=brushes.get(shape.get("brush_index").getAsInt());
+        for(int[] shape:dev.teekasfigure.exporter.SceneTimeline.rawShapes(manifest,line)){
+            var brush=brushes.get(shape[0]);
             var variant=brush.has("variant")?brush.getAsJsonObject("variant"):new JsonObject();
             String type=brush.get("entity_type").getAsString(),look;
             if(type.equals("minecraft:sheep"))look="sheep "+(variant.has("color")?variant.get("color").getAsString():"white");
             else if(type.equals("minecraft:llama"))look="llama "+(variant.has("color")?variant.get("color").getAsString():"none");
             else if(type.equals("minecraft:shulker"))look="shulker "+(variant.has("color")?variant.get("color").getAsString():"none");
             else if(type.equals("minecraft:tropical_fish")){
-                var dyes=shape.getAsJsonArray("dyes");
-                look="fish "+variant.get("pattern").getAsString()+" "+DyeColor.byId(dyes.get(0).getAsInt()).getName()+" "+DyeColor.byId(dyes.get(1).getAsInt()).getName();
+                look="fish "+variant.get("pattern").getAsString()+" "+DyeColor.byId(shape[1]&15).getName()+" "+DyeColor.byId(shape[1]>>4).getName();
             } else look="other";
             String natural=variant.has("variant")?variant.get("variant").getAsString():fresh.computeIfAbsent(type,t -> natural(net.minecraft.entity.EntityType.get(t).orElseThrow().create(world)));
             if(!natural.isEmpty())look=(look.equals("other")?type.substring(type.indexOf(':')+1):look)+" "+natural;

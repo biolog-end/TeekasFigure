@@ -44,7 +44,7 @@ impl Options {
         // This is the format/complexity limit of the palette, not a cap on
         // evolutionary settings. 256 entries allow a bounded reusable LUT.
         if !(1..=256).contains(&self.colors) || self.dither_size == 0 {
-            return Err("Palette: 1–256 colors; pattern size must be positive / Палитра: 1–256 цветов; размер рисунка должен быть положительным".into());
+            return Err("Palette: 1-256 colors; pattern size must be positive / Палитра: 1-256 цветов; размер рисунка должен быть положительным".into());
         }
         for value in [
             self.strength,

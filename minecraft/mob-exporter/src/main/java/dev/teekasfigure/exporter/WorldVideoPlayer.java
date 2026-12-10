@@ -62,6 +62,12 @@ public final class WorldVideoPlayer {
     }
 
     public static void start(MinecraftServer server, UUID owner, SceneTimeline scene, boolean clearOthers, double cameraFov, double cameraAspect) {
+        start(server, owner, scene, clearOthers, cameraFov, cameraAspect, true);
+    }
+
+    public static void start(
+        MinecraftServer server, UUID owner, SceneTimeline scene, boolean clearOthers, double cameraFov, double cameraAspect, boolean loop
+    ) {
         stop(server);
         PlaybackWatchdog.resume();
         WorldVideoPlayer.Session s = null;
@@ -72,7 +78,7 @@ public final class WorldVideoPlayer {
                 throw new Exception("Player left the world");
             }
 
-            s = new WorldVideoPlayer.Session(server, player, scene, cameraFov, cameraAspect);
+            s = new WorldVideoPlayer.Session(server, player, scene, cameraFov, cameraAspect, loop);
             session = s;
             if (clearOthers) {
                 for (ServerWorld world : server.getWorlds()) {
@@ -242,11 +248,41 @@ public final class WorldVideoPlayer {
         return Double.isFinite(aspect) ? Math.clamp(aspect, 0.25, 4.0) : 1.7777777777777777;
     }
 
+    public static void setLoop(MinecraftServer server, boolean loop) {
+        WorldVideoPlayer.Session s = session;
+        if (s != null && s.server == server && s.loop != loop) {
+            if (!loop && s.playbackStart != 0L && s.scene.count > 1L && s.frame != null) {
+                long now = System.nanoTime();
+                // Re-anchor inside the current pass so elapsed time from prior loops never jumps straight to the end.
+                s.anchorFrame = s.requestedFrame >= 0L ? s.requestedFrame : s.frame.index();
+                s.playbackStart = now;
+                if (s.paused) {
+                    s.pausedAt = now;
+                }
+
+                if (s.requestedFrame < 0L && s.frame.index() == s.scene.count - 1L) {
+                    s.next = null;
+                }
+            }
+
+            s.loop = loop;
+        }
+    }
+
     public static void pause(MinecraftServer server) {
         WorldVideoPlayer.Session s = session;
         if (s != null && s.server == server) {
             long now = System.nanoTime();
             s.paused = !s.paused;
+            if (!s.paused
+                && s.playbackStart != 0L
+                && s.frame != null
+                && Schedule.shouldRestartOnResume(s.frame.index(), s.requestedFrame, s.applying, s.scene.count, s.loop)) {
+                seekTo(s, 0L);
+                publish(s, null);
+                return;
+            }
+
             if (s.playbackStart != 0L) {
                 if (s.paused) {
                     s.pausedAt = now;
@@ -482,18 +518,25 @@ public final class WorldVideoPlayer {
                         }
                     }
 
+                    if (!s.applying && !s.paused && s.requestedFrame < 0L && Schedule.shouldAutoPause(s.frame.index(), s.scene.count, s.loop)) {
+                        long endNow = System.nanoTime();
+                        s.paused = true;
+                        s.anchorFrame = s.frame.index();
+                        s.playbackStart = endNow;
+                        s.pausedAt = endNow;
+                        s.next = null;
+                    }
+
                     if (!s.applying && s.next == null) {
                         if (s.requestedFrame >= 0L) {
                             prefetch(s, s.requestedFrame);
                         } else if (!s.paused && s.scene.count > 1L) {
                             long desired = s.desired(System.nanoTime());
-                            prefetch(s, desired == s.frame.index() ? (s.frame.index() + 1L) % s.scene.count : desired);
+                            long nextFrame = Schedule.nextPrefetch(s.frame.index(), desired, s.scene.count, s.loop);
+                            if (nextFrame >= 0L) {
+                                prefetch(s, nextFrame);
+                            }
                         }
-                    }
-
-                    if (s.scene.count == 1L && !s.applying && !s.paused) {
-                        s.paused = true;
-                        s.pausedAt = System.nanoTime();
                     }
 
                     publish(s, null);
@@ -671,7 +714,7 @@ public final class WorldVideoPlayer {
                 || this.scale <= 0.0F
                 || !Float.isFinite(this.horizontalScale)
                 || this.horizontalScale <= 0.0F
-                || this.horizontalScale > 64.001F
+                || this.horizontalScale > Participant.MAX_SCALE + 0.001F
                 || Math.abs(this.x) > 2.99E7
                 || Math.abs(this.z) > 2.99E7
                 || Math.abs(this.y) > 1.9E7) {
@@ -726,12 +769,14 @@ public final class WorldVideoPlayer {
         boolean initialized;
         boolean applying = true;
         boolean paused;
+        boolean loop;
 
-        Session(MinecraftServer server, ServerPlayerEntity player, SceneTimeline scene, double cameraFov, double cameraAspect) throws Exception {
+        Session(MinecraftServer server, ServerPlayerEntity player, SceneTimeline scene, double cameraFov, double cameraAspect, boolean loop) throws Exception {
             this.server = server;
             this.world = player.getServerWorld();
             this.owner = player.getUuid();
             this.scene = scene;
+            this.loop = loop;
             this.cameraFov = WorldVideoPlayer.safeFov(cameraFov);
             this.cameraAspect = WorldVideoPlayer.safeAspect(cameraAspect);
             this.oldPosition = player.getPos();
@@ -802,12 +847,55 @@ public final class WorldVideoPlayer {
         long desired(long now) {
             if (this.playbackStart == 0L) {
                 return 0L;
-            } else {
-                // A keyframe is applied at the end of the next server tick, so it is asked for a tick early.
-                long played = this.paused ? this.pausedAt - this.playbackStart : now - this.playbackStart + PLAYBACK_LEAD;
-                double elapsed = (double)Math.max(0L, played) / 1.0E9;
-                return (this.anchorFrame + (long)Math.floor(elapsed * this.scene.fps) % this.scene.count) % this.scene.count;
             }
+            // A keyframe is applied at the end of the next server tick, so it is asked for a tick early.
+            long played = this.paused ? this.pausedAt - this.playbackStart : now - this.playbackStart + PLAYBACK_LEAD;
+            return Schedule.desired(this.anchorFrame, played, this.scene.fps, this.scene.count, this.loop);
+        }
+    }
+
+    /** Pure frame-scheduling helpers without Minecraft references so headless checks can verify them. */
+    public static final class Schedule {
+        private Schedule() {
+        }
+
+        public static long desired(long anchorFrame, long playedNanos, double fps, long count, boolean loop) {
+            if (count <= 1L) {
+                return 0L;
+            }
+            double elapsed = (double)Math.max(0L, playedNanos) / 1.0E9;
+            long steps = Math.max(0L, (long)Math.floor(elapsed * fps));
+            long last = count - 1L;
+            if (!loop) {
+                long clampedAnchor = Math.clamp(anchorFrame, 0L, last);
+                return steps >= last - clampedAnchor ? last : clampedAnchor + steps;
+            }
+            return (Math.floorMod(anchorFrame, count) + steps % count) % count;
+        }
+
+        public static long nextPrefetch(long currentFrame, long desiredFrame, long count, boolean loop) {
+            if (count <= 1L) {
+                return -1L;
+            }
+            if (desiredFrame != currentFrame) {
+                return desiredFrame;
+            }
+            if (loop) {
+                return (currentFrame + 1L) % count;
+            }
+            return currentFrame + 1L < count ? currentFrame + 1L : -1L;
+        }
+
+        public static boolean shouldAutoPause(long currentFrame, long count, boolean loop) {
+            return count == 1L || !loop && currentFrame == count - 1L;
+        }
+
+        public static boolean shouldRestartOnResume(long currentFrame, long requestedFrame, boolean applying, long count, boolean loop) {
+            if (loop || count <= 1L || applying) {
+                return false;
+            }
+            long current = requestedFrame >= 0L ? requestedFrame : currentFrame;
+            return current == count - 1L;
         }
     }
 

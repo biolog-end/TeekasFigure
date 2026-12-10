@@ -1,0 +1,13 @@
+{
+  "chunk_images": 50,
+  "sets": [
+    {"name": "mobs", "source": "minecraft/mob-exporter/run/teekasfigure_exports/mobs_top_20261120_195419_277", "tinted": false, "train": "all", "val": "all"},
+    {"name": "mobs", "source": "minecraft/mob-exporter/run/teekasfigure_exports/mobs_top_20261120_195419_277", "tinted": true, "metrics": ["bt709"], "exclude": ["minecraft__sheep", "minecraft__polar_bear"], "train": 1600, "val": 48},
+    {"name": "emoji", "source": "ml/data/brush_sets/emoji", "tinted": false, "train": 500, "val": 48, "subset": [40, 400]},
+    {"name": "emoji", "source": "ml/data/brush_sets/emoji", "tinted": true, "metrics": ["bt709"], "train": 1600, "val": 48, "subset": [40, 400]},
+    {"name": "openmoji", "source": "ml/data/brush_sets/openmoji", "tinted": false, "train": 500, "val": 48, "subset": [40, 400]},
+    {"name": "openmoji", "source": "ml/data/brush_sets/openmoji", "tinted": true, "metrics": ["bt709"], "train": 1600, "val": 48, "subset": [40, 400]},
+    {"name": "runes", "source": "ml/data/brush_sets/runes", "tinted": true, "metrics": ["bt709"], "stretch": true, "train": 800, "val": 48},
+    {"name": "triangles", "source": "ml/data/brush_sets/triangles", "tinted": true, "metrics": ["bt709"], "stretch": true, "opacity": true, "train": 800, "val": 48}
+  ]
+}

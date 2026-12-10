@@ -18,10 +18,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import Dict, Iterator, Optional
+from typing import Dict, Iterator, Optional, Tuple
 
 import torch
 from torch.utils.data import DataLoader
@@ -30,7 +32,7 @@ ML_DIR = Path(__file__).resolve().parent
 if str(ML_DIR) not in sys.path:
     sys.path.insert(0, str(ML_DIR))
 
-from mobpainter.brushes import load_brush_set
+from mobpainter.brushes import BrushSet, load_brush_set
 from mobpainter.compositor import build_proposal_input
 from mobpainter.config import DEFAULT_MOB_EXPORT_DIR, MobPainterConfig
 from mobpainter.losses import LossWeights, compute_stage1_loss, evaluate_delta_e_recovery
@@ -54,7 +56,9 @@ def cosine_lr(step: int, total_steps: int, base_lr: float, warmup_steps: int, mi
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Stage 2 Teacher Distillation for MobPainter.")
-    p.add_argument("--data-dir", type=Path, required=True, help="Directory containing train/val shards")
+    p.add_argument(
+        "--data-dir", type=Path, nargs="+", required=True, help="Directories containing train/val shards"
+    )
     p.add_argument("--mob-dir", type=Path, default=DEFAULT_MOB_EXPORT_DIR)
     p.add_argument("--init-ckpt", type=Path, default=None, help="Stage 1 checkpoint to initialize from")
     p.add_argument("--resume", type=Path, default=None, help="Stage 2 checkpoint to resume")
@@ -81,6 +85,26 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--save-every", type=int, default=2000)
     p.add_argument("--max-val-batches", type=int, default=16)
     p.add_argument("--oklab", action="store_true", help="Train with exact OKLab perceptual scoring")
+    p.add_argument(
+        "--metric-input",
+        action="store_true",
+        help="One model for both metrics: each shard's metric scores its batches and feeds a flag plane",
+    )
+    p.add_argument(
+        "--tinted-input",
+        action="store_true",
+        help="One model for both color modes: a flag plane tells it the brushes are tinted",
+    )
+    p.add_argument(
+        "--aspect-output",
+        action="store_true",
+        help="Also predict log(scale_y / scale_x), learned from jobs with non-uniform scaling",
+    )
+    p.add_argument(
+        "--group-table",
+        action="store_true",
+        help="Predict the mob group, not the brush: one learned embedding per group (MobPainter v4)",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--export-onnx", action="store_true")
     return p.parse_args()
@@ -92,6 +116,27 @@ def _infinite_loader(loader: DataLoader) -> Iterator[SyntheticBatch]:
             yield batch
 
 
+BrushKey = Optional[Tuple[str, bool]]
+
+
+def load_brush_sets(
+    keys: set, default: BrushSet, cfg: MobPainterConfig, device: torch.device
+) -> Dict[BrushKey, BrushSet]:
+    """Every brush set the shards name. Only the encoder textures stay on the GPU; the
+    full ones are needed only to render validation strokes."""
+    sets: Dict[BrushKey, BrushSet] = {None: default}
+    for key in sorted(k for k in keys if k is not None):
+        folder, tinted = key
+        bs = load_brush_set(
+            folder,
+            shape_resolution=cfg.shape_resolution,
+            encoder_resolution=cfg.brush_encoder_size,
+            preserve_color=not tinted,
+        )
+        sets[key] = replace(bs, encoder_textures=bs.encoder_textures.to(device))
+    return sets
+
+
 def main() -> None:
     args = parse_args()
     torch.manual_seed(args.seed)
@@ -101,7 +146,17 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     args.out.mkdir(parents=True, exist_ok=True)
 
-    cfg = MobPainterConfig(mob_export_dir=args.mob_dir, oklab_scoring=args.oklab)
+    if args.tinted_input and not args.metric_input:
+        raise SystemExit("--tinted-input needs --metric-input")
+    in_channels = 12 if args.tinted_input else 11 if args.metric_input else 10
+    cfg = MobPainterConfig(
+        mob_export_dir=args.mob_dir,
+        oklab_scoring=args.oklab,
+        in_channels=in_channels,
+        aspect_output=args.aspect_output,
+    )
+    # Without a metric input every batch is scored in the one metric of the run.
+    metric_of = (lambda b: b.oklab) if cfg.metric_input else (lambda b: cfg.oklab_scoring)
     brush_set = load_brush_set(
         args.mob_dir,
         shape_resolution=cfg.shape_resolution,
@@ -116,12 +171,40 @@ def main() -> None:
         args.data_dir, split="train", augment_rot90=not args.no_rot_aug
     )
     val_ds = TeacherShardDataset(args.data_dir, split="val", augment_rot90=False)
+    # Labels on the --mob-dir brushes in original colors share the default set.
+    mob_dir = args.mob_dir.resolve()
+    for ds in (train_ds, val_ds):
+        ds.brush_keys = [
+            None if k is not None and not k[1] and Path(k[0]).resolve() == mob_dir else k
+            for k in ds.brush_keys
+        ]
+    brush_sets = load_brush_sets(set(train_ds.brush_keys) | set(val_ds.brush_keys), brush_set, cfg, device)
+    groups_of = {
+        key: torch.tensor([m.group_id for m in bs.meta], dtype=torch.long, device=device)
+        for key, bs in brush_sets.items()
+    }
+    names = {**train_ds.set_names, **val_ds.set_names}
+    set_name = lambda key: "mobs" if key is None else names[key] + ("/tinted" if key[1] else "")
+    if len(brush_sets) > 1:
+        print(f"{len(brush_sets)} brush sets, {sum(bs.num_brushes for bs in brush_sets.values())} brushes")
+    if args.group_table and set(train_ds.brush_keys) != {None}:
+        raise SystemExit("--group-table trains on the default mob set only")
 
     train_sampler = AspectBucketBatchSampler(
-        train_ds.shapes, batch_size=args.batch_size, shuffle=True, drop_last=False, seed=args.seed
+        train_ds.shapes,
+        batch_size=args.batch_size,
+        shuffle=True,
+        drop_last=False,
+        seed=args.seed,
+        groups=list(zip(train_ds.metrics, train_ds.brush_keys, train_ds.stretch)),
     )
     val_sampler = AspectBucketBatchSampler(
-        val_ds.shapes, batch_size=args.batch_size, shuffle=False, drop_last=False, seed=args.seed
+        val_ds.shapes,
+        batch_size=args.batch_size,
+        shuffle=False,
+        drop_last=False,
+        seed=args.seed,
+        groups=list(zip(val_ds.metrics, val_ds.brush_keys, val_ds.stretch)),
     )
 
     train_loader = DataLoader(
@@ -130,6 +213,7 @@ def main() -> None:
         collate_fn=collate_teacher_batch,
         num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
+        persistent_workers=(args.num_workers > 0),
     )
     val_loader = DataLoader(
         val_ds,
@@ -141,11 +225,22 @@ def main() -> None:
 
     model = MobPainter(cfg).to(device)
     if args.init_ckpt is not None and args.resume is None:
-        ckpt = torch.load(args.init_ckpt, map_location=device)
-        model.load_state_dict(ckpt["model"])
+        ckpt = torch.load(args.init_ckpt, map_location=device, weights_only=True)
+        model.load_weights(ckpt["model"])
         print(f"Initialized Stage 2 weights from {args.init_ckpt} (step={ckpt.get('step', '?')})")
+    # Brush index the group-table model renders each group as: its first natural look.
+    group_brushes = None
+    if args.group_table:
+        group_brushes = torch.tensor([m[0] for m in brush_set.group_natural], dtype=torch.long, device=device)
+        with torch.no_grad():
+            z = model.encode_brushes(brush_set.encoder_textures)
+        init = torch.stack([z[members].mean(dim=0) for members in brush_set.group_natural])
+        model.enable_group_table(torch.nn.functional.normalize(init, dim=-1))
+        print(f"Group table: {brush_set.num_groups} groups from {brush_set.num_brushes} brushes")
 
     canvas_params = list(model.canvas_net.parameters()) + [model.logit_scale]
+    if model.group_table is not None:
+        canvas_params.append(model.group_table)
     brush_params = list(model.brush_encoder.parameters())
     optimizer = torch.optim.AdamW(
         [
@@ -171,17 +266,18 @@ def main() -> None:
         best_recovery = float(ckpt.get("best_recovery", -1.0))
         print(f"Resumed Stage 2 from {args.resume} at step {start_step} (best_recovery={best_recovery:.4f})")
 
-    synth: Optional[SyntheticStrokeGenerator] = None
+    synth: Dict[bool, SyntheticStrokeGenerator] = {}
     if args.synth_mix > 0.0:
-        synth = SyntheticStrokeGenerator(
-            brush_set,
-            device=device,
-            luma_weight=cfg.luma_weight,
-            use_oklab=cfg.oklab_scoring,
-            max_bg_strokes=10,
-            num_gt_strokes=6,
-            noise_prob=0.25,
-        )
+        for oklab in (False, True) if cfg.metric_input else (cfg.oklab_scoring,):
+            synth[oklab] = SyntheticStrokeGenerator(
+                brush_set,
+                device=device,
+                luma_weight=cfg.luma_weight,
+                use_oklab=oklab,
+                max_bg_strokes=10,
+                num_gt_strokes=6,
+                noise_prob=0.25,
+            )
 
     loss_weights = LossWeights()
     metrics_path = args.out / "metrics.jsonl"
@@ -208,21 +304,31 @@ def main() -> None:
         for pg in optimizer.param_groups:
             pg["lr"] = lr * float(pg.get("lr_mult", 1.0))
 
-        use_synth = synth is not None and (torch.rand(1).item() < args.synth_mix)
+        use_synth = bool(synth) and (torch.rand(1).item() < args.synth_mix)
         if use_synth:
-            batch = synth.sample_batch(args.batch_size, 256, 256)
+            oklab = random.choice(list(synth))
+            batch = replace(synth[oklab].sample_batch(args.batch_size, 256, 256), oklab=oklab)
         else:
             batch = move_batch_to_device(next(train_iter), device)
+        if group_brushes is not None:
+            batch = replace(batch, shape_index=group_of_brush[batch.shape_index])
+        batch_brushes = brush_sets[batch.brush_key]
+        tinted = batch.brush_key is not None and batch.brush_key[1]
 
         x_in = build_proposal_input(
-            batch.target, batch.canvas, luma_weight=cfg.luma_weight, use_oklab=cfg.oklab_scoring
+            batch.target,
+            batch.canvas,
+            luma_weight=cfg.luma_weight,
+            use_oklab=metric_of(batch),
+            metric_plane=cfg.metric_input,
+            tinted=tinted if cfg.tinted_input else None,
         )
 
         model.train()
         optimizer.zero_grad(set_to_none=True)
 
         with torch.cuda.amp.autocast(enabled=use_amp, dtype=amp_dtype):
-            brush_z = model.encode_brushes(brush_set.encoder_textures)
+            brush_z = model.brush_embeddings(batch_brushes.encoder_textures)
             gain_pred, geom_pred, query_pred = model.canvas_net(x_in)
             loss, step_metrics = compute_stage1_loss(
                 model=model,
@@ -232,7 +338,7 @@ def main() -> None:
                 brush_embeddings=brush_z,
                 batch=batch,
                 weights=loss_weights,
-                group_of_brush=group_of_brush,
+                group_of_brush=None if group_brushes is not None else groups_of[batch.brush_key],
             )
 
         if not torch.isfinite(loss):
@@ -283,15 +389,29 @@ def main() -> None:
         if step_num % args.val_every == 0 or step_num == args.steps:
             model.eval()
             val_acc: Dict[str, float] = {}
+            val_by_metric: Dict[bool, Dict[str, float]] = {}
+            n_by_metric: Dict[bool, int] = {}
+            rec_by_set: Dict[str, list] = {}
             n_val = 0
             with torch.no_grad():
-                brush_z_val = model.encode_brushes(brush_set.encoder_textures)
+                brush_z_val = {
+                    key: model.brush_embeddings(bs.encoder_textures) for key, bs in brush_sets.items()
+                }
                 for vi, vb_cpu in enumerate(val_loader):
                     if vi >= args.max_val_batches:
                         break
                     vb = move_batch_to_device(vb_cpu, device)
+                    if group_brushes is not None:
+                        vb = replace(vb, shape_index=group_of_brush[vb.shape_index])
+                    v_oklab = metric_of(vb)
+                    v_tinted = vb.brush_key is not None and vb.brush_key[1]
                     vx = build_proposal_input(
-                        vb.target, vb.canvas, luma_weight=cfg.luma_weight, use_oklab=cfg.oklab_scoring
+                        vb.target,
+                        vb.canvas,
+                        luma_weight=cfg.luma_weight,
+                        use_oklab=v_oklab,
+                        metric_plane=cfg.metric_input,
+                        tinted=v_tinted if cfg.tinted_input else None,
                     )
                     with torch.cuda.amp.autocast(enabled=use_amp, dtype=amp_dtype):
                         vg, vgeo, vq = model.canvas_net(vx)
@@ -300,28 +420,59 @@ def main() -> None:
                             gain_pred=vg,
                             geom_pred=vgeo,
                             query_pred=vq,
-                            brush_embeddings=brush_z_val,
+                            brush_embeddings=brush_z_val[vb.brush_key],
                             batch=vb,
                             weights=loss_weights,
-                            group_of_brush=group_of_brush,
+                            group_of_brush=None if group_brushes is not None else groups_of[vb.brush_key],
                         )
                     rec = evaluate_delta_e_recovery(
-                        model, brush_set, vb, luma_weight=cfg.luma_weight, use_oklab=cfg.oklab_scoring
+                        model,
+                        brush_sets[vb.brush_key],
+                        vb,
+                        luma_weight=cfg.luma_weight,
+                        use_oklab=v_oklab,
+                        group_brushes=group_brushes,
+                        tinted=v_tinted,
                     )
-                    for k, v in {**vm, **rec}.items():
+                    merged = {**vm, **rec}
+                    m_acc = val_by_metric.setdefault(v_oklab, {})
+                    for k, v in merged.items():
                         val_acc[k] = val_acc.get(k, 0.0) + v
+                        m_acc[k] = m_acc.get(k, 0.0) + v
+                    n_by_metric[v_oklab] = n_by_metric.get(v_oklab, 0) + 1
+                    rec_by_set.setdefault(set_name(vb.brush_key), []).append(rec["val_gain_recovery"])
                     n_val += 1
 
             if n_val > 0:
                 val_acc = {k: v / n_val for k, v in val_acc.items()}
+                metric_tag = ""
+                if cfg.metric_input and len(val_by_metric) > 1:
+                    per_m = {
+                        m: {k: v / n_by_metric[m] for k, v in acc.items()}
+                        for m, acc in val_by_metric.items()
+                    }
+                    # Unweighted average across metrics so best.pt reflects both BT.709 and OKLab.
+                    val_acc["val_gain_recovery"] = sum(
+                        per_m[m]["val_gain_recovery"] for m in per_m
+                    ) / float(len(per_m))
+                    val_acc["bt709_gain_recovery"] = per_m[False]["val_gain_recovery"]
+                    val_acc["oklab_gain_recovery"] = per_m[True]["val_gain_recovery"]
+                    metric_tag = (
+                        f" [bt709={per_m[False]['val_gain_recovery']*100:.1f}% "
+                        f"oklab={per_m[True]['val_gain_recovery']*100:.1f}%]"
+                    )
                 print(
                     f"  [VAL step {step_num:5d}] loss={val_acc['loss']:.3f} | "
                     f"top1={val_acc['top1_acc']*100:.1f}% top5={val_acc['top5_acc']*100:.1f}% "
                     f"grp={val_acc.get('group_top1_acc', 0.0)*100:.1f}% | "
                     f"xy={val_acc['xy_err_px']:.2f}px ang={val_acc['ang_err_deg']:.1f}deg | "
-                    f"dE_recovery={val_acc['val_gain_recovery']*100:.1f}% "
+                    f"dE_recovery={val_acc['val_gain_recovery']*100:.1f}%{metric_tag} "
                     f"(improved={val_acc['val_improved_frac']*100:.0f}%)"
                 )
+                if len(rec_by_set) > 1:
+                    per_set = {name: sum(r) / len(r) for name, r in sorted(rec_by_set.items())}
+                    val_acc["recovery_by_set"] = per_set
+                    print("    by set: " + ", ".join(f"{n}={r*100:.1f}%" for n, r in per_set.items()))
                 with metrics_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps({"phase": "val", "step": step_num, **val_acc}) + "\n")
 
@@ -361,7 +512,7 @@ def main() -> None:
         if best_ckpt.is_file():
             ckpt = torch.load(best_ckpt, map_location="cpu")
             model.load_state_dict(ckpt["model"])
-        export_all(model, args.out / "onnx")
+        export_all(model, args.out / "onnx", group_keys=brush_set.group_keys if args.group_table else None)
 
 
 if __name__ == "__main__":

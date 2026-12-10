@@ -8,8 +8,10 @@ import json
 import math
 import re
 import shutil
+import struct
 import tempfile
 import uuid
+import zlib
 from pathlib import Path
 
 
@@ -58,7 +60,57 @@ def read_mapping(path):
     return result
 
 
+# frames.bin (schema 2): one zlib record per frame, see the app's scene_codec.rs.
+BIN_HEADER = b"TKFS\x02\x00\x00\x00"
+BIN_SHAPE = struct.Struct("<QHBiiiiHB3s3sHHH")
+# DyeColor.getEntityColor() of Minecraft 1.21.1, in DyeColor order.
+DYES = [0xF9FFFE, 0xF9801D, 0xC74EBD, 0x3AB3DA, 0xFED83D, 0x80C71F, 0xF38BAA, 0x474F52,
+        0x9D9D97, 0x169C9C, 0x8932B8, 0x3C44AA, 0x835432, 0x5E7C16, 0xB02E26, 0x1D1D21]
+
+
+def read_bin_frames(scene, manifest):
+    """Schema-2 frames in the schema-1 shape layout, up to the manifest's frame_count."""
+    fps = number(manifest["fps"], "fps", True)
+    with (scene / "frames.bin").open("rb") as stream:
+        if stream.read(len(BIN_HEADER)) != BIN_HEADER:
+            raise ValueError("Unknown frames.bin header")
+        for count in range(integer(manifest["frame_count"], "frame_count")):
+            head = stream.read(4)
+            if len(head) != 4:
+                raise ValueError("Manifest frame_count disagrees with frames.bin")
+            (length,) = struct.unpack("<I", head)
+            if length > 1 << 30:
+                raise ValueError("Oversized scene frame")
+            record = stream.read(length)
+            decompressor = zlib.decompressobj()
+            raw = decompressor.decompress(record, 1 << 30)
+            if len(record) != length or not decompressor.eof or len(raw) < 12:
+                raise ValueError("Incomplete scene frame")
+            index, shape_count = struct.unpack_from("<QI", raw)
+            if index != count or len(raw) != 12 + shape_count * BIN_SHAPE.size:
+                raise ValueError("Corrupt scene frame")
+            shapes = []
+            for at in range(12, len(raw), BIN_SHAPE.size):
+                ident, brush, kind, x, y, w, h, rot, alpha, body, pattern, hue, sat, bright = BIN_SHAPE.unpack_from(raw, at)
+                shape = {"id": ident, "brush_index": brush, "center_px": [x / 64, y / 64], "size_px": [w / 64, h / 64],
+                         "rotation_radians": rot / 65536 * math.tau, "opacity": alpha / 255,
+                         "original_colors": kind != 0, "tint_rgb": [c / 255 for c in body],
+                         "hue_turns": hue / 65536, "saturation": sat / 1000, "brightness": bright / 1000}
+                if kind == 2:
+                    try:
+                        shape["dyes"] = [DYES.index(int.from_bytes(body, "big")), DYES.index(int.from_bytes(pattern, "big"))]
+                    except ValueError:
+                        raise ValueError("Two-tone shape has a color no dye makes") from None
+                shapes.append(shape)
+            yield {"frame_index": count, "time_seconds": count / fps, "shapes": shapes}
+    if not manifest["frame_count"]:
+        raise ValueError("Scene is empty")
+
+
 def read_frames(scene, manifest):
+    if manifest.get("schema_version") == 2:
+        yield from read_bin_frames(scene, manifest)
+        return
     count = 0
     fps = number(manifest["fps"], "fps", True)
     with (scene / "frames.jsonl").open(encoding="utf-8") as stream:
@@ -142,7 +194,7 @@ def generate(scene, output, options):
     if output.exists():
         raise ValueError(f"Output already exists: {output}. Choose a new folder.")
     manifest = json.loads((scene / "scene.json").read_text(encoding="utf-8"))
-    if manifest.get("schema_version") != 1:
+    if manifest.get("schema_version") not in (1, 2):
         raise ValueError("Unsupported scene schema")
     if not manifest.get("complete") and not options.allow_partial:
         raise ValueError("Scene is incomplete. To use saved frames, explicitly pass --allow-partial.")

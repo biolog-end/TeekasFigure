@@ -366,6 +366,56 @@ impl GpuContext {
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
+    /// Swaps in brushes with a full mip chain, sampled trilinearly, for
+    /// rendering at another size. `levels[l][i]` is brush `i` at
+    /// `resolution >> l`. Evaluation keeps reading the original array.
+    pub fn set_mipmapped_brushes(&mut self, levels: &[Vec<Vec<u8>>], resolution: u32) {
+        let layers = levels[0].len() as u32;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Mipmapped Shape Array"),
+            size: wgpu::Extent3d { width: resolution, height: resolution, depth_or_array_layers: layers },
+            mip_level_count: levels.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (level, brushes) in levels.iter().enumerate() {
+            let size = (resolution >> level).max(1);
+            for (i, pixels) in brushes.iter().enumerate() {
+                self.queue.write_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: &texture,
+                        mip_level: level as u32,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: i as u32 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    pixels,
+                    wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * size), rows_per_image: Some(size) },
+                    wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                );
+            }
+        }
+        self.shape_array_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        self.shape_array = texture;
+        self.num_shapes = layers;
+        self.shape_resolution = resolution;
+        self.composite_sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Render Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+    }
+
     /// Clear the canvas to black.
     pub fn clear_canvas(&self) {
         let mut encoder = self
@@ -794,13 +844,15 @@ impl GpuContext {
             ],
         });
 
+        // Nearest, as the evaluation reads brushes: filtering blends in the
+        // transparent texels, and the dark fringes it paints were never scored.
         let composite_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Composite Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
@@ -1127,6 +1179,57 @@ mod hardware_tests {
     }
 
     #[test]
+    #[ignore = "requires GPU; a placed brush changes the canvas error by exactly its score"]
+    fn compositing_realizes_the_predicted_score() {
+        let settings = Settings {
+            shape_resolution: 16,
+            max_texture_size: 64,
+            ..Settings::default()
+        };
+        // White disc on transparent black texels; each one lands on the last.
+        let disc = ShapeLayer {
+            pixels: (0..16 * 16)
+                .flat_map(|p| {
+                    let (x, y) = ((p % 16) as f32 - 7.5, (p / 16) as f32 - 7.5);
+                    if x * x + y * y < 36.0 { [255, 255, 255, 255] } else { [0, 0, 0, 0] }
+                })
+                .collect(),
+        };
+        let target = vec![250; 64 * 64 * 4];
+        let gpu = GpuContext::new(&target, (64, 64), &[disc], &settings).unwrap();
+        gpu.clear_canvas();
+        let total = |gpu: &GpuContext| {
+            let canvas = crate::io::output::read_canvas_image(gpu).unwrap();
+            crate::algorithm::canvas_error::total_error(canvas.as_raw(), &target, settings.scoring_luma_weight(), false)
+        };
+        for (x, y, scale, rotation) in [(32.0, 32.0, 5.0, 0.0), (30.0, 34.0, 2.2, 0.4), (35.5, 29.0, 1.3, 1.0)] {
+            let candidate = CandidateParams {
+                shape_index: 0,
+                x,
+                y,
+                rotation,
+                scale,
+                scale_y: scale,
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                alpha: 1.0,
+                use_original_color: 1.0,
+                hue_shift: 0.0,
+                saturation_scale: 1.0,
+                brightness_scale: 1.0,
+                cover_layer: 0.0,
+                pattern_color: 0,
+            };
+            let before = total(&gpu);
+            let predicted = f64::from(gpu.evaluate_candidates(&[candidate])[0]);
+            gpu.composite_shape(&candidate);
+            let realized = total(&gpu) - before;
+            assert!((realized - predicted).abs() < 0.01 * predicted.abs() + 0.5, "{realized} vs {predicted}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires GPU; checks the closed-form color and opacity of tinted brushes"]
     fn solved_colors_score_what_they_paint_and_beat_nearby_colors() {
         for (perceptual_scoring, oklab_scoring) in [(false, false), (true, false), (false, true)] {
@@ -1443,6 +1546,7 @@ mod hardware_tests {
             &settings,
             &layers,
             &["creeper.png".into(), "rabbit.png".into()],
+            &crate::io::scene::SceneMeta::default(),
         )
         .unwrap();
         let mut reference = Vec::new();
@@ -1469,38 +1573,24 @@ mod hardware_tests {
             .write_frame(pipeline.shapes.iter().map(|s| (s.id, s.params)))
             .unwrap();
         let folder = writer.finish().unwrap();
-        for (index, line) in std::fs::read_to_string(folder.join("frames.jsonl"))
-            .unwrap()
-            .lines()
-            .enumerate()
-        {
-            let frame: crate::io::scene::Frame = serde_json::from_str(line).unwrap();
+        let (_, mut reader) = crate::io::scene::SceneReader::open(&folder).unwrap();
+        let mut index = 0;
+        while let Some(frame) = reader.next_frame() {
             gpu.clear_canvas();
-            for s in frame.shapes {
-                gpu.composite_shape(&CandidateParams {
-                    shape_index: s.brush_index,
-                    x: s.center_px[0],
-                    y: s.center_px[1],
-                    rotation: s.rotation_radians,
-                    scale: s.size_px[0] / 16.0,
-                    scale_y: s.size_px[1] / 16.0,
-                    alpha: s.opacity,
-                    use_original_color: if s.original_colors { 1.0 } else { 0.0 },
-                    r: s.tint_rgb[0],
-                    g: s.tint_rgb[1],
-                    b: s.tint_rgb[2],
-                    hue_shift: s.hue_turns,
-                    saturation_scale: s.saturation,
-                    brightness_scale: s.brightness,
-                    cover_layer: 0.0,
-                    pattern_color: 0,
-                });
+            for (_, shape) in frame.unwrap() {
+                gpu.composite_shape(&shape);
             }
-            assert_eq!(
-                crate::io::output::read_canvas_image(&gpu).unwrap(),
-                reference[index]
-            );
+            let canvas = crate::io::output::read_canvas_image(&gpu).unwrap();
+            // Positions are stored to 1/64 px, so edge texels may differ.
+            let differing = canvas
+                .pixels()
+                .zip(reference[index].pixels())
+                .filter(|(a, b)| a.0.iter().zip(b.0).any(|(x, y)| x.abs_diff(y) > 2))
+                .count();
+            assert!(differing <= 8, "frame {index}: {differing} pixels differ");
+            index += 1;
         }
+        assert_eq!(index, reference.len());
     }
 
     #[test]

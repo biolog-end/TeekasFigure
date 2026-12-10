@@ -35,6 +35,15 @@ from PIL import Image
 # images.cocodataset.org serves a certificate for another host; the bucket path is HTTPS-clean.
 COCO_VAL2017_URL = "https://s3.amazonaws.com/images.cocodataset.org/zips/val2017.zip"
 DAVIS_2017_URL = "https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip"
+# Exclusively Dark: 7363 low-light photos, twilight to near black (BSD-3-Clause).
+EXDARK_URL = "https://huggingface.co/datasets/SatwikKambham/ex-dark/resolve/main/ExDark.zip"
+# Blender Foundation open movies (CC-BY): 3D animation, the first three mostly dark.
+OPEN_FILMS = (
+    ("elephants_dream", "https://download.blender.org/ED/elephantsdream-480-h264-st-aac.mov"),
+    ("sintel", "https://download.blender.org/durian/movies/Sintel.2010.720p.mkv.zip"),
+    ("tears_of_steel", "https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov"),
+    ("big_buck_bunny", "https://download.blender.org/peach/bigbuckbunny_movies/big_buck_bunny_480p_h264.mov.zip"),
+)
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi"}
 
@@ -153,6 +162,175 @@ def collect_davis_video_frames(out_dir: Path, count: int, max_side: int, seed: i
                     continue
     print(f"Collected {len(records)} DAVIS 2017 real-video frames across {len(videos)} videos.")
     return records
+
+
+def collect_exdark(out_dir: Path, count: int, max_side: int, seed: int) -> List[Dict]:
+    """Random low-light photos from ExDark, one source group per photo."""
+    if count <= 0:
+        return []
+    cache_zip = out_dir / "_cache" / "exdark.zip"
+    cache_zip.parent.mkdir(parents=True, exist_ok=True)
+    if not cache_zip.is_file():
+        print(f"Downloading ExDark (~1.5 GB) from {EXDARK_URL} ...")
+        urllib.request.urlretrieve(EXDARK_URL, cache_zip)
+
+    records: List[Dict] = []
+    rng = random.Random(seed)
+    with zipfile.ZipFile(cache_zip, "r") as zf:
+        members = sorted(m for m in zf.namelist() if Path(m).suffix.lower() in IMAGE_EXTS)
+        rng.shuffle(members)
+        for member in members:
+            if len(records) >= count:
+                break
+            try:
+                with zf.open(member) as f:
+                    im = Image.open(io.BytesIO(f.read()))
+                    if min(im.size) < 160:
+                        continue
+                    stem = hashlib.sha1(member.encode("utf-8")).hexdigest()[:12]
+                    rel = Path("images") / "dark_photos" / f"exdark_{stem}.jpg"
+                    w, h = _save_resized_rgb(im, out_dir / rel, max_side)
+                    records.append(
+                        {
+                            "path": str(rel).replace("\\", "/"),
+                            "domain": "dark_photos",
+                            "source_group": f"exdark:{stem}",
+                            "width": w,
+                            "height": h,
+                        }
+                    )
+            except Exception:
+                continue
+    print(f"Collected {len(records)} ExDark low-light photos.")
+    return records
+
+
+def ffmpeg_exe() -> str:
+    """System ffmpeg, else the static build shipped with `imageio-ffmpeg`."""
+    import shutil
+
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    import imageio_ffmpeg
+
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def film_frames(
+    video: Path, out_dir: Path, name: str, count: int, max_side: int, seed: int, every_s: float = 2.0
+) -> List[Dict]:
+    """Up to `count` distinct frames of one film, every `every_s` seconds.
+
+    Drops black and flat frames (fades, title cards, credits) and frames that
+    barely differ from the last one kept. Frames of one minute share a source
+    group, so neighbouring shots never land on both sides of the split.
+    """
+    kept: List[Tuple[int, np.ndarray, np.ndarray]] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        cmd = [
+            ffmpeg_exe(),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video),
+            "-vf",
+            f"fps={1.0 / every_s},scale='min({max_side},iw)':-2",
+            str(Path(tmp) / "f_%05d.png"),
+        ]
+        if subprocess.run(cmd, check=False).returncode != 0:
+            print(f"[WARN] ffmpeg failed on {video}; skipping film.")
+            return []
+        last_thumb: Optional[np.ndarray] = None
+        for i, fpath in enumerate(sorted(Path(tmp).glob("f_*.png"))):
+            with Image.open(fpath) as im:
+                rgb = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
+            luma = rgb @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+            if luma.mean() < 0.02 or luma.std() < 0.03:
+                continue
+            thumb = np.asarray(Image.fromarray((luma * 255).astype(np.uint8)).resize((16, 16)), dtype=np.float32) / 255.0
+            if last_thumb is not None and np.abs(thumb - last_thumb).mean() < 0.03:
+                continue
+            last_thumb = thumb
+            kept.append((i, rgb, luma))
+
+    rng = random.Random(seed)
+    if len(kept) > count:
+        kept = sorted(rng.sample(kept, count), key=lambda k: k[0])
+    records: List[Dict] = []
+    for i, rgb, _ in kept:
+        rel = Path("images") / "film3d" / f"{name}_{i:05d}.jpg"
+        w, h = _save_resized_rgb(Image.fromarray(np.rint(rgb * 255).astype(np.uint8)), out_dir / rel, max_side)
+        records.append(
+            {
+                "path": str(rel).replace("\\", "/"),
+                "domain": "film3d",
+                "source_group": f"film:{name}:{int(i * every_s) // 60}",
+                "width": w,
+                "height": h,
+            }
+        )
+    lumas = [float(k[2].mean()) for k in kept]
+    dark = sum(l < 0.2 for l in lumas)
+    print(f"Collected {len(records)} frames of {name} ({dark} with mean luma below 0.2).")
+    return records
+
+
+def collect_open_films(out_dir: Path, count: int, max_side: int, seed: int) -> List[Dict]:
+    """Frames of the Blender open movies, `count` split evenly between films."""
+    if count <= 0:
+        return []
+    cache = out_dir / "_cache" / "films"
+    cache.mkdir(parents=True, exist_ok=True)
+    records: List[Dict] = []
+    per_film = (count + len(OPEN_FILMS) - 1) // len(OPEN_FILMS)
+    for name, url in OPEN_FILMS:
+        download = cache / Path(url).name
+        if not download.is_file():
+            print(f"Downloading {name} from {url} ...")
+            urllib.request.urlretrieve(url, download)
+        video = download
+        if download.suffix == ".zip":
+            with zipfile.ZipFile(download) as zf:
+                member = next(m for m in zf.namelist() if Path(m).suffix.lower() in VIDEO_EXTS)
+                video = cache / Path(member).name
+                if not video.is_file():
+                    with zf.open(member) as src, open(video, "wb") as dst:
+                        dst.write(src.read())
+        records.extend(film_frames(video, out_dir, name, per_film, max_side, seed))
+    return records
+
+
+def darken(img: Image.Image, rng: random.Random) -> Image.Image:
+    """Night-like copy: much less light, sometimes a cool tint, a little less color."""
+    srgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+    lin = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+    lin = lin * rng.uniform(0.03, 0.25)
+    if rng.random() < 0.5:
+        lin = lin * np.array([rng.uniform(0.7, 0.95), rng.uniform(0.85, 1.0), 1.0], dtype=np.float32)
+    luma = (lin @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32))[..., None]
+    lin = luma + (lin - luma) * rng.uniform(0.6, 1.0)
+    lin = np.clip(lin, 0.0, 1.0)
+    out = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1.0 / 2.4) - 0.055)
+    return Image.fromarray(np.clip(np.rint(out * 255.0), 0, 255).astype(np.uint8))
+
+
+def add_darkened_copies(out_dir: Path, records: List[Dict], share: float, seed: int) -> List[Dict]:
+    """Darkened copies of `share` of `records`, in the source group of their original."""
+    if share <= 0:
+        return []
+    rng = random.Random(seed)
+    picked = rng.sample(records, int(round(len(records) * share)))
+    copies: List[Dict] = []
+    for rec in picked:
+        src = out_dir / rec["path"]
+        rel = Path(rec["path"]).with_name(Path(rec["path"]).stem + "_dark.jpg")
+        with Image.open(src) as im:
+            darken(im, rng).save(out_dir / rel, format="JPEG", quality=95)
+        copies.append({**rec, "path": str(rel).replace("\\", "/"), "darkened": True})
+    print(f"Added {len(copies)} darkened copies.")
+    return copies
 
 
 def collect_hf_stream(
@@ -377,6 +555,14 @@ def main() -> None:
     p.add_argument("--real-video", type=int, default=400, help="Number of DAVIS 2017 real-world video frames")
     p.add_argument("--anime", type=int, default=600, help="Number of HF anime scenes/wallpapers/illustrations")
     p.add_argument("--cartoons", type=int, default=400, help="Number of HF 2D/3D animation & cartoon frames")
+    p.add_argument("--dark-photos", type=int, default=0, help="Number of ExDark low-light photos")
+    p.add_argument("--films", type=int, default=0, help="Number of frames from the Blender open movies")
+    p.add_argument(
+        "--darken-share",
+        type=float,
+        default=0.0,
+        help="Share of photos/video/anime/cartoon images that also get a darkened copy",
+    )
     p.add_argument(
         "--local-dir",
         action="append",
@@ -429,6 +615,9 @@ def main() -> None:
                 max_side=args.max_side,
             )
         )
+        all_records.extend(add_darkened_copies(args.out, list(all_records), args.darken_share, args.seed))
+        all_records.extend(collect_exdark(args.out, args.dark_photos, args.max_side, args.seed))
+        all_records.extend(collect_open_films(args.out, args.films, args.max_side, args.seed))
 
     for spec in args.local_dir:
         if "=" not in spec:

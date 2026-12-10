@@ -1,0 +1,53 @@
+# Mobs: 2.7x faster than 10000/25/0.1/9 at about 1% more error (tuned 2026-11-28).
+# Tracked copy of `release/presets/Мобы - быстро.toml` used by the Rust teacher (`src/teacher.rs`).
+shape_set = "mobs_top_20261120_195419_277"
+batch_size = 5000
+max_shapes = 280
+mutations_per_frame = 1
+max_texture_size = 462
+vram_budget_mb = 2048
+perceptual_scoring = true
+structural_scoring = false
+luma_weight = 1.0
+scale_min = 0.10000000149011612
+scale_max = 8.5
+shape_resolution = 128
+mutations_per_shape = 50
+displacement_weight = 0.009999999776482582
+scene_change_tolerance = 0.004999999888241291
+interpolation_steps = 2
+target_fps = 12
+evolve_opacity = false
+evolve_rotation = true
+export_scene = true
+use_original_colors = true
+evolve_non_uniform_scale = false
+evolve_hue = false
+evolve_saturation = false
+evolve_brightness = false
+video_recolor = false
+efficient_figure_usage = true
+preserve_audio = true
+save_progress_gif = true
+gif_fps = 20
+gif_frames = 120
+gif_max_width = 480
+num_generations = 15
+min_improvement = -0.5
+use_min_improvement = true
+max_rejections = 20
+survival_rate = 0.02
+children_per_parent = 49
+diversity_mode = false
+diversity_penalty_increment = 1.0
+diversity_decay_enabled = true
+diversity_decay_amount = 0.009999999776482582
+
+[palette_adaptation]
+colors = 32
+strength = 1.0
+smoothing = 0.3499999940395355
+contrast = 0.15000000596046448
+desaturation = 0.15000000596046448
+mix_colors = true
+dither_size = 4

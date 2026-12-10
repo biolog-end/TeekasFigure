@@ -1,8 +1,8 @@
 """Differentiable 2D shape compositor and perceptual error matching WGSL shaders.
 
-Matches pixel-for-pixel:
-- `src/gpu/shaders/composite.wgsl` (`sampling="bilinear"`, `FilterMode::Linear` + `ClampToEdge`)
-- `src/gpu/shaders/mse_eval.wgsl` (`sampling="nearest"`, `textureLoad` + `color_error` / `lab_error`)
+With `sampling="nearest"` it matches pixel-for-pixel both `src/gpu/shaders/composite.wgsl`
+(`FilterMode::Nearest`) and `src/gpu/shaders/mse_eval.wgsl` (`textureLoad` + `color_error` /
+`lab_error`). `sampling="bilinear"` is the differentiable approximation.
 """
 
 from __future__ import annotations
@@ -90,18 +90,27 @@ def build_proposal_input(
     *,
     luma_weight: float = 1.0,
     use_oklab: bool = False,
+    metric_plane: bool = False,
+    tinted: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Construct the 10-channel input tensor `[B, 10, H, W]` for MobPainter.
+    """Construct the input tensor `[B, 10..12, H, W]` for MobPainter.
 
     Channels:
         0..2: target RGB `[0, 1]`
         3..5: canvas RGB `[0, 1]`
         6..8: target - canvas `[-1, 1]`
         9:    perceptual_error(canvas, target) from `mse_eval.wgsl`
+        10:   with `metric_plane`, 1 when channel 9 is OKLab, 0 when BT.709
+        11:   with `tinted` given, 1 for tinted brushes, 0 for original colors
     """
     residual = target - canvas
     err = pixel_error(canvas, target, luma_weight=luma_weight, use_oklab=use_oklab)
-    return torch.cat([target, canvas, residual, err], dim=1)
+    planes = [target, canvas, residual, err]
+    if metric_plane:
+        planes.append(torch.full_like(err, 1.0 if use_oklab else 0.0))
+    if tinted is not None:
+        planes.append(torch.full_like(err, 1.0 if tinted else 0.0))
+    return torch.cat(planes, dim=1)
 
 
 def rgb2hsv(c: torch.Tensor) -> torch.Tensor:
@@ -242,8 +251,8 @@ def render_shape_layer(
         use_original_color: `[B]` or float (`0` tinted, `1` original, `2` two-tone).
         color_rgb: `[B, 3]` RGB for tinted mode or two-tone body dye.
         pattern_rgb: `[B, 3]` RGB for two-tone pattern dye.
-        sampling: `"bilinear"` (matches `composite.wgsl`, differentiable) or
-            `"nearest"` (matches `mse_eval.wgsl` `textureLoad`).
+        sampling: `"bilinear"` (differentiable) or `"nearest"` (matches the app's
+            `composite.wgsl` and `mse_eval.wgsl`).
         shape_resolution: Override `shape_res` (defaults to `shape_rgba.shape[-1]`).
 
     Returns:
@@ -390,6 +399,30 @@ def composite_shape(
     if quantize_u8:
         composited = torch.round(composited.clamp(0.0, 1.0) * 255.0) / 255.0
     return composited
+
+
+def solve_tinted_color(
+    canvas_rgb: torch.Tensor,
+    target_rgb: torch.Tensor,
+    shape_rgba: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    scale: torch.Tensor,
+    rotation: torch.Tensor,
+    *,
+    scale_y: Optional[torch.Tensor] = None,
+    sampling: str = "nearest",
+) -> torch.Tensor:
+    """`[B, 3]` color of an opaque tinted stroke that minimizes the squared error, clamped
+    to `[0, 1]`: the unpinned first round of `solve_paint` in `mse_eval.wgsl`."""
+    _, _, H, W = canvas_rgb.shape
+    shade, mask = render_shape_layer(
+        shape_rgba, H, W, x, y, scale, rotation, scale_y=scale_y, use_original_color=0.0, sampling=sampling
+    )
+    ml = mask * shade
+    num = (ml * (target_rgb - (1.0 - mask) * canvas_rgb)).sum(dim=(2, 3))
+    den = (ml * ml).sum(dim=(2, 3)).clamp(min=1.0e-6)
+    return (num / den).clamp(0.0, 1.0)
 
 
 def eval_delta_error(

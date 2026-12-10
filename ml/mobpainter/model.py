@@ -7,7 +7,8 @@ Architecture:
   extracts multi-scale features down to `H/32 x W/32`, fuses via FPN to `H/4 x W/4`,
   and predicts per-anchor (`A = 3`: Small / Medium / Large):
     1. `gain`: `[B, A, H/4, W/4]` - predicted `log1p(max(0, -delta_E))`
-    2. `geom`: `[B, A, 5, H/4, W/4]` - `(dx, dy, d_log_scale, cos_r, sin_r)`
+    2. `geom`: `[B, A, 5, H/4, W/4]` - `(dx, dy, d_log_scale, cos_r, sin_r)`, plus
+       `log_aspect` with `aspect_output`
     3. `query`: `[B, A, D, H/4, W/4]` - L2-normalized brush query vector
 - `MobPainter`: binds `CanvasProposalNet` + `BrushEncoder` + learnable temperature `tau`
   (`q · Z^T / tau`), with runtime brush masking and NMS proposal decoding.
@@ -109,6 +110,16 @@ class BrushEncoder(nn.Module):
         return F.normalize(z, p=2, dim=-1, eps=1.0e-6)
 
 
+# scale_y / scale_x within exp(+-2.5) ~= [0.08x, 12x].
+MAX_LOG_ASPECT = 2.5
+
+
+def split_aspect(scale: torch.Tensor, log_aspect: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """`(scale_x, scale_y)` of a stroke whose geometric-mean scale is `scale`."""
+    half = 0.5 * log_aspect
+    return scale * torch.exp(-half), scale * torch.exp(half)
+
+
 class CanvasProposalNet(nn.Module):
     """Dense multi-scale FPN proposal network outputting `H/4 x W/4` dense maps."""
 
@@ -149,7 +160,7 @@ class CanvasProposalNet(nn.Module):
         )
 
         self.gain_head = nn.Conv2d(fpn_dim, num_anchors, kernel_size=1)
-        self.geom_head = nn.Conv2d(fpn_dim, num_anchors * 5, kernel_size=1)
+        self.geom_head = nn.Conv2d(fpn_dim, num_anchors * cfg.geom_dims, kernel_size=1)
         self.query_head = nn.Conv2d(fpn_dim, num_anchors * embed_dim, kernel_size=1)
 
         # Register anchor scales for geometry decoding
@@ -169,7 +180,7 @@ class CanvasProposalNet(nn.Module):
 
         Returns:
             gain: `[B, A, H/4, W/4]` predicted `log1p(gain)`
-            geom: `[B, A, 5, H/4, W/4]` `(dx, dy, d_log_scale, cos_r, sin_r)`
+            geom: `[B, A, 5 or 6, H/4, W/4]` `(dx, dy, d_log_scale, cos_r, sin_r[, log_aspect])`
             query: `[B, A, D, H/4, W/4]` L2-normalized brush query vectors
         """
         s1 = self.stem(x)
@@ -199,13 +210,16 @@ class CanvasProposalNet(nn.Module):
         geo_feat = self.geo_tower(p2)
         gain = self.gain_head(geo_feat)  # [B, A, H4, W4]
 
-        raw_geom = self.geom_head(geo_feat).view(B, A, 5, H4, W4)
+        raw_geom = self.geom_head(geo_feat).view(B, A, self.cfg.geom_dims, H4, W4)
         dx = 1.5 * torch.tanh(raw_geom[:, :, 0:1])
         dy = 1.5 * torch.tanh(raw_geom[:, :, 1:2])
         # Bounded log-scale residual: exp(+-1.5) ~= [0.22x, 4.48x] around each anchor
         d_log_scale = 1.5 * torch.tanh(raw_geom[:, :, 2:3])
         rot_vec = F.normalize(raw_geom[:, :, 3:5], p=2, dim=2, eps=1.0e-6)
-        geom = torch.cat([dx, dy, d_log_scale, rot_vec], dim=2)  # [B, A, 5, H4, W4]
+        parts = [dx, dy, d_log_scale, rot_vec]
+        if self.cfg.aspect_output:
+            parts.append(MAX_LOG_ASPECT * torch.tanh(raw_geom[:, :, 5:6]))
+        geom = torch.cat(parts, dim=2)  # [B, A, 5 or 6, H4, W4]
 
         q_feat = self.query_tower(p2)
         query = self.query_head(q_feat).view(B, A, D, H4, W4)
@@ -222,6 +236,7 @@ class DecodedProposals:
     y: torch.Tensor  # [B, K] pixels
     scale: torch.Tensor  # [B, K]
     rotation: torch.Tensor  # [B, K] radians
+    log_aspect: torch.Tensor  # [B, K] log(scale_y / scale_x), 0 without `aspect_output`
     shape_index: torch.Tensor  # [B, K] int64
     gain: torch.Tensor  # [B, K] predicted log1p gain
     brush_logits: torch.Tensor  # [B, K, N]
@@ -238,6 +253,39 @@ class MobPainter(nn.Module):
         self.logit_scale = nn.Parameter(
             torch.tensor(math.log(1.0 / self.cfg.init_temperature), dtype=torch.float32)
         )
+        # `[G, D]` when the model picks a mob group instead of a brush.
+        self.register_parameter("group_table", None)
+
+    def enable_group_table(self, init: torch.Tensor) -> None:
+        """Learn one embedding per mob group, starting from `init` `[G, D]`."""
+        self.group_table = nn.Parameter(init.detach().clone().float())
+
+    def brush_embeddings(self, encoder_textures: torch.Tensor) -> torch.Tensor:
+        """`Z`: the group table when enabled, else the encoded brushes."""
+        if self.group_table is not None:
+            return F.normalize(self.group_table, dim=-1)
+        return self.encode_brushes(encoder_textures)
+
+    def load_weights(self, state: Dict[str, torch.Tensor]) -> None:
+        """`load_state_dict` that also takes a checkpoint with fewer input planes or
+        without the aspect output: the missing weights start at zero, so the model
+        first behaves as the old one."""
+        own_state = self.state_dict()
+        key = "canvas_net.stem.conv.weight"
+        own = own_state[key]
+        if key in state and state[key].shape[1] < own.shape[1]:
+            widened = torch.zeros_like(own)
+            widened[:, : state[key].shape[1]] = state[key]
+            state = {**state, key: widened}
+        anchors, dims = self.cfg.num_anchors, self.cfg.geom_dims
+        for key in ("canvas_net.geom_head.weight", "canvas_net.geom_head.bias"):
+            old = state.get(key)
+            if old is not None and old.shape[0] < own_state[key].shape[0]:
+                old_dims = old.shape[0] // anchors
+                widened = torch.zeros_like(own_state[key]).view(anchors, dims, *old.shape[1:])
+                widened[:, :old_dims] = old.view(anchors, old_dims, *old.shape[1:])
+                state = {**state, key: widened.view_as(own_state[key])}
+        self.load_state_dict(state)
 
     def encode_brushes(self, brush_textures: torch.Tensor) -> torch.Tensor:
         """Compute L2-normalized brush embeddings `Z in R^(N x D)`."""
@@ -297,7 +345,7 @@ class MobPainter(nn.Module):
 
         Args:
             gain: `[B, A, H4, W4]`
-            geom: `[B, A, 5, H4, W4]`
+            geom: `[B, A, 5 or 6, H4, W4]`
             query: `[B, A, D, H4, W4]`
             brush_embeddings: `[N, D]`
             top_k: Number of proposals to keep per image.
@@ -327,13 +375,14 @@ class MobPainter(nn.Module):
         row_idx = rem // W4
         col_idx = rem % W4
 
-        # Gather geom [B, K, 5] and query [B, K, D]
-        geom_flat = geom.permute(0, 1, 3, 4, 2).reshape(B, A * H4 * W4, 5)
+        # Gather geom [B, K, G] and query [B, K, D]
+        G = geom.shape[2]
+        geom_flat = geom.permute(0, 1, 3, 4, 2).reshape(B, A * H4 * W4, G)
         query_flat = query.permute(0, 1, 3, 4, 2).reshape(B, A * H4 * W4, D)
-        idx_geo = flat_idx.unsqueeze(-1).expand(B, k, 5)
+        idx_geo = flat_idx.unsqueeze(-1).expand(B, k, G)
         idx_q = flat_idx.unsqueeze(-1).expand(B, k, D)
 
-        sel_geom = torch.gather(geom_flat, dim=1, index=idx_geo)  # [B, K, 5]
+        sel_geom = torch.gather(geom_flat, dim=1, index=idx_geo)  # [B, K, G]
         sel_query = torch.gather(query_flat, dim=1, index=idx_q)  # [B, K, D]
 
         x = (col_idx.to(gain.dtype) + 0.5 + sel_geom[..., 0]) * stride
@@ -357,6 +406,7 @@ class MobPainter(nn.Module):
             y=y,
             scale=scale,
             rotation=rotation,
+            log_aspect=sel_geom[..., 5] if G > 5 else torch.zeros_like(rotation),
             shape_index=shape_index,
             gain=top_gain,
             brush_logits=brush_logits,
@@ -402,15 +452,15 @@ class MobPainterPeaksOnnxWrapper(nn.Module):
         cell_weight: torch.Tensor,  # [1, 1, H/4, W/4]
         brush_embeddings: torch.Tensor,  # [N, D]
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns `(peak_score [K], peak_index [K], peak_geom [K, 5], peak_logits [K, N])`.
+        """Returns `(peak_score [K], peak_index [K], peak_geom [K, G], peak_logits [K, N])`.
 
         `peak_index` is the flat `(anchor, row, col)` cell, `peak_geom` the raw
-        `(dx, dy, d_log_scale, cos_r, sin_r)` and `peak_logits` the unscaled `q · Z^T`.
+        `(dx, dy, d_log_scale, cos_r, sin_r[, log_aspect])` and `peak_logits` the unscaled `q · Z^T`.
         """
         gain, geom, query = self.canvas_net(x)
-        anchors, dim = gain.shape[1], query.shape[2]
+        anchors, dims, dim = gain.shape[1], geom.shape[2], query.shape[2]
         score, index = pick_peaks(gain, cell_weight, self.max_peaks)
-        geom_cells = geom.reshape(anchors, 5, -1).permute(0, 2, 1).reshape(-1, 5)
+        geom_cells = geom.reshape(anchors, dims, -1).permute(0, 2, 1).reshape(-1, dims)
         query_cells = query.reshape(anchors, dim, -1).permute(0, 2, 1).reshape(-1, dim)
         peak_geom = geom_cells.index_select(0, index)
         peak_query = query_cells.index_select(0, index)

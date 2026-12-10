@@ -17,6 +17,10 @@ public final class UiRegressionCheck {
         check(Localizations.fallback("teekasfigure.player.start","en_us").equals("Start scene"),"English labels load directly from classpath");
         check(Localizations.fallback("teekasfigure.player.record","ru_ru").equals("Записать в MP4"),"Russian record button label loads from classpath");
         check(Localizations.fallback("teekasfigure.player.record","en_us").equals("Record MP4"),"English record button label loads from classpath");
+        check(Localizations.fallback("teekasfigure.player.end_loop","ru_ru").equals("В конце видео: повторять заново"),"Russian loop option label loads from classpath");
+        check(Localizations.fallback("teekasfigure.player.end_pause","ru_ru").equals("В конце видео: пауза на последнем кадре"),"Russian pause-at-end option label loads from classpath");
+        check(Localizations.fallback("teekasfigure.player.end_loop","en_us").equals("At end of video: replay"),"English loop option label loads from classpath");
+        check(Localizations.fallback("teekasfigure.player.end_pause","en_us").equals("At end of video: pause on last frame"),"English pause-at-end option label loads from classpath");
         check(Localizations.fallback("teekasfigure.player.start","fr_fr").equals("Start scene"),"unsupported languages have readable English fallback");
         check(TinyFileDialogs.tinyfd_getGlobalChar("tinyfd_version")!=null,"Minecraft's native dialog library loads with AWT disabled (no dialog is opened)");
         Path base=Files.createTempDirectory(Path.of("build"),"ui-check-");
@@ -46,6 +50,26 @@ public final class UiRegressionCheck {
         Files.writeString(latest.resolve("minecraft_mapping.json"),row.replace("\"pose\":\"bat_flying\"","\"pose\":\"bat_flying\",\"capture_view\":\"front\""));
         try(var scene=new SceneTimeline(latest.resolve("scene.json"),256,new AtomicBoolean(),new AtomicInteger())){
             check(scene.frontView,"front-view mapping selects the forward-facing stage and camera");
+        }
+        // Schema 2: one tropical fish in zlib-compressed binary, dyed orange with a black pattern.
+        Files.writeString(latest.resolve("scene.json"),rootJson.toString().replace("\"schema_version\":1","\"schema_version\":2,\"frames_file\":\"frames.bin\""));
+        Files.writeString(latest.resolve("minecraft_mapping.json"),"[{\"brush_index\":0,\"entity_type\":\"minecraft:tropical_fish\",\"reference_size_blocks\":[1,1],\"depth_blocks\":1,\"pivot_blocks\":[0,0,0],\"yaw_offset_degrees\":0,\"variant\":{\"pattern\":\"kob\"}}]");
+        var shape=java.nio.ByteBuffer.allocate(12+42).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        shape.putLong(0).putInt(1).putLong(7).putShort((short)0).put((byte)2).putInt(160*64).putInt(120*64).putInt(32*64).putInt(32*64)
+            .putShort((short)16384).put((byte)255).put((byte)0xF9).put((byte)0x80).put((byte)0x1D).put((byte)0x1D).put((byte)0x1D).put((byte)0x21)
+            .putShort((short)0).putShort((short)1000).putShort((short)1000);
+        var deflater=new java.util.zip.Deflater();deflater.setInput(shape.array());deflater.finish();
+        byte[] packed=new byte[256];int length=deflater.deflate(packed);deflater.end();
+        var bin=java.nio.ByteBuffer.allocate(8+4+length).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bin.put(new byte[]{'T','K','F','S',2,0,0,0}).putInt(length).put(packed,0,length);
+        Files.write(latest.resolve("frames.bin"),bin.array());
+        Files.delete(latest.resolve("frames.jsonl"));
+        try(var scene=new SceneTimeline(latest.resolve("scene.json"),256,new AtomicBoolean(),new AtomicInteger())){
+            var fish=scene.advanceTo(0).shapes().get(0);
+            check(fish.id()==7 && fish.x()==160 && fish.y()==120 && fish.size()==32,"schema-2 binary frames decode position and size");
+            check(Math.abs(fish.rotation()-Math.PI/2)<1e-6,"schema-2 rotation is a quarter turn");
+            check(fish.dyes()==(1|15<<4),"schema-2 two-tone colors map back to orange body and black pattern dyes");
+            check(SceneTimeline.rawShapes(latest.resolve("scene.json"),0).get(0)[1]==(1|15<<4),"raw shape reader sees the same dyes");
         }
         // Remove only this test's newly created directory, never any game directory.
         try(var files=Files.walk(base)){for(var file:files.sorted(Comparator.reverseOrder()).toList())Files.delete(file);}

@@ -29,6 +29,25 @@ public final class PlaybackRegressionCheck {
         token.set(true);boolean cancelled=false;
         try{LayerPacker.pack(List.of(q(1,0,50,50,20,0)),brushes,masks,100,100,token);}catch(java.io.IOException error){cancelled=true;}
         check(cancelled,"layout work can be cancelled without touching the world");
+        check(WorldVideoPlayer.Schedule.desired(0,1_000_000_000L,10.0,10,true)==0,"looping playback wraps past the last frame");
+        check(WorldVideoPlayer.Schedule.desired(0,1_000_000_000L,10.0,10,false)==9,"pause-at-end playback clamps to the last frame");
+        check(WorldVideoPlayer.Schedule.desired(0,Long.MAX_VALUE,10.0,10,false)==9,"pause-at-end playback stays clamped on huge elapsed time");
+        check(WorldVideoPlayer.Schedule.desired(7,500_000_000L,10.0,10,false)==9,"pause-at-end playback clamps from a nonzero anchor frame");
+        check(WorldVideoPlayer.Schedule.desired(7,150_000_000L,10.0,10,false)==8,"pause-at-end playback advances normally before the last frame");
+        check(WorldVideoPlayer.Schedule.desired(5,-50_000_000L,10.0,10,false)==5,"negative elapsed time keeps the anchor frame");
+        check(WorldVideoPlayer.Schedule.nextPrefetch(9,9,10,true)==0,"looping playback prefetches frame 0 from the last frame");
+        check(WorldVideoPlayer.Schedule.nextPrefetch(9,9,10,false)==-1,"pause-at-end playback does not prefetch past the last frame");
+        check(WorldVideoPlayer.Schedule.nextPrefetch(8,8,10,false)==9,"pause-at-end playback prefetches the last frame from the previous frame");
+        check(WorldVideoPlayer.Schedule.nextPrefetch(3,9,10,false)==9,"pause-at-end playback jumps straight to the desired frame when behind");
+        check(WorldVideoPlayer.Schedule.shouldAutoPause(0,1,true) && WorldVideoPlayer.Schedule.shouldAutoPause(0,1,false),"single-frame scenes auto-pause regardless of loop setting");
+        check(!WorldVideoPlayer.Schedule.shouldAutoPause(9,10,true) && WorldVideoPlayer.Schedule.shouldAutoPause(9,10,false),"multi-frame scenes auto-pause on the last frame only when loop is off");
+        check(!WorldVideoPlayer.Schedule.shouldAutoPause(8,10,false),"multi-frame scenes do not auto-pause before the last frame");
+        check(WorldVideoPlayer.Schedule.shouldRestartOnResume(9,-1,false,10,false),"resuming while paused on the last frame restarts when loop is off");
+        check(WorldVideoPlayer.Schedule.shouldRestartOnResume(5,9,false,10,false),"resuming with a pending seek to the last frame restarts when loop is off");
+        check(!WorldVideoPlayer.Schedule.shouldRestartOnResume(9,8,false,10,false),"resuming after stepping back from the last frame continues instead of restarting");
+        check(!WorldVideoPlayer.Schedule.shouldRestartOnResume(9,-1,true,10,false),"resuming while applying the last frame waits instead of discarding it");
+        check(!WorldVideoPlayer.Schedule.shouldRestartOnResume(9,-1,false,10,true),"resuming on the last frame does not jump when loop is on");
+        check(!WorldVideoPlayer.Schedule.shouldRestartOnResume(0,-1,false,1,false),"resuming a single-frame scene does not restart");
         String path=System.getProperty("scenePath");
         if(path!=null) {
             long start=System.nanoTime();var progress=new AtomicInteger();
@@ -45,6 +64,26 @@ public final class PlaybackRegressionCheck {
                 double seconds=(System.nanoTime()-start)/1e9;
                 check(seconds<30,"full validation and replay of the reported scene completes within 30 seconds without Minecraft");
                 System.out.printf(Locale.ROOT,"Reported scene: %.3fs, %.3f pixels/block, %.3f blocks packed height, largest mob scale %.3f%n",seconds,scene.pixelsPerBlock,scene.maxStackHeight,largest);
+            }
+        }
+        String compare=System.getProperty("comparePaths");
+        if(compare!=null) {
+            String[] pair=compare.split(";");
+            try(var a=new SceneTimeline(Path.of(pair[0]),4096,new AtomicBoolean(),new AtomicInteger());
+                var b=new SceneTimeline(Path.of(pair[1]),4096,new AtomicBoolean(),new AtomicInteger())) {
+                check(a.count==b.count && a.peakMobs==b.peakMobs,"JSON and binary copies of a scene have the same frames and peak");
+                double worst=0;
+                for(long i=0;i<a.count;i++) {
+                    var fa=a.advanceTo(i).shapes();var fb=b.advanceTo(i).shapes();
+                    if(fa.size()!=fb.size())throw new AssertionError("frame "+i+" shape count differs");
+                    for(int j=0;j<fa.size();j++) {
+                        var x=fa.get(j);var y=fb.get(j);
+                        if(x.id()!=y.id()||x.brush()!=y.brush()||x.dyes()!=y.dyes())throw new AssertionError("frame "+i+" shape "+j+" differs");
+                        double turn=Math.abs(Math.IEEEremainder(x.rotation()-y.rotation(),Math.PI*2));
+                        worst=Math.max(worst,Math.max(Math.max(Math.abs(x.x()-y.x()),Math.abs(x.y()-y.y())),Math.max(Math.abs(x.size()-y.size()),turn*100)));
+                    }
+                }
+                check(worst<=1.0/64,"binary copy matches within quantization (worst "+worst+")");
             }
         }
         System.out.println("Playback regression checks passed: "+passed);

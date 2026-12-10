@@ -7,7 +7,7 @@
 //! decodes their geometry, picks brushes with runtime masking and applies exact
 //! `BrushVariants::recolor`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use image::{imageops, RgbaImage};
@@ -24,6 +24,17 @@ pub const PEAKS_MODEL: &str = "mob_painter_peaks.onnx";
 pub const BRUSH_ENCODER_MODEL: &str = "brush_encoder.onnx";
 pub const PEAKS_MODEL_OKLAB: &str = "mob_painter_peaks_oklab.onnx";
 pub const BRUSH_ENCODER_MODEL_OKLAB: &str = "brush_encoder_oklab.onnx";
+/// One model for both scoring metrics: an 11th input plane tells it which one.
+pub const PEAKS_MODEL_V3: &str = "mob_painter_peaks_v3.onnx";
+pub const BRUSH_ENCODER_MODEL_V3: &str = "brush_encoder_v3.onnx";
+/// Mobs in original colors: one learned embedding per mob group, no brush
+/// encoder; the zone recolor picks the look.
+pub const PEAKS_MODEL_V4: &str = "mob_painter_peaks_v4.onnx";
+pub const GROUPS_V4: &str = "mob_painter_groups_v4.json";
+/// Any brush set in both color modes: a 12th input plane flags tinted brushes
+/// and a 6th geometry value, `log(scale_y / scale_x)`, stretches strokes.
+pub const PEAKS_MODEL_ALL: &str = "painter_peaks_allpainter_v1.onnx";
+pub const BRUSH_ENCODER_MODEL_ALL: &str = "brush_encoder_allpainter_v1.onnx";
 
 const BRUSH_ENCODER_SIZE: u32 = 64;
 const STRIDE: usize = 4;
@@ -51,12 +62,49 @@ pub struct NeuralProposalConfig {
     pub refine_children_per_parent: u32,
     /// Initial mutation reach multiplier for neural refinement (anneals across generations).
     pub refine_step_scale: f32,
-    /// Prefer `*_oklab.onnx` models when present (matches `settings.oklab_scoring`).
+    /// `settings.oklab_scoring`: picks `*_oklab.onnx` models when present, and the
+    /// metric the `*_v3.onnx` model is told about.
     pub prefer_oklab: bool,
     /// Most non-overlapping strokes one network call may place.
     pub max_strokes: usize,
     /// An island keeps evolving past the race only if it scores at least this share of the leader.
     pub island_share: f32,
+    /// The brushes are tinted (`!use_original_colors`).
+    pub tinted: bool,
+    pub model: ModelChoice,
+}
+
+/// Which network to load; `Auto` takes v4, else v3 for a mob set in original
+/// colors, AllPainter for any other set, else v3, else the older pairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelChoice {
+    #[default]
+    Auto,
+    V3,
+    V4,
+    AllPainter,
+}
+
+impl std::str::FromStr for ModelChoice {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "v3" => Ok(Self::V3),
+            "v4" => Ok(Self::V4),
+            "allpainter" => Ok(Self::AllPainter),
+            other => Err(format!("unknown MobPainter model {other:?}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Legacy,
+    V3,
+    V4,
+    AllPainter,
 }
 
 impl Default for NeuralProposalConfig {
@@ -72,6 +120,8 @@ impl Default for NeuralProposalConfig {
             prefer_oklab: false,
             max_strokes: 16,
             island_share: 0.25,
+            tinted: false,
+            model: ModelChoice::Auto,
         }
     }
 }
@@ -138,11 +188,17 @@ impl NetGeometry {
 /// Loaded MobPainter DirectML sessions + cached brush embeddings `Z ∈ R^(N×128)`.
 pub struct NeuralProposalModel {
     net: Session,
+    /// One row per brush, or per mob group for v4.
     brush_embeddings: Vec<f32>,
     num_brushes: usize,
+    /// v4: the brushes of each embedding row's group.
+    group_members: Option<Vec<Vec<u32>>>,
+    family: Family,
     geom: NetGeometry,
-    /// Reusable planar `[1, 10, H, W]` input buffer to avoid per-step heap churn.
+    /// Reusable planar `[1, channels, H, W]` input buffer to avoid per-step heap churn.
     input_buf: Vec<f32>,
+    /// Input planes: 10; 11 with the metric flag plane (v3, v4); 12 with the tinted flag (AllPainter).
+    channels: usize,
     /// Reusable `[1, 1, H/4, W/4]` peak weights.
     cell_weight: Vec<f32>,
     /// Present when the canvas is larger than the network input.
@@ -157,7 +213,8 @@ pub struct NeuralProposalModel {
     /// Fast content fingerprint of the target frame stored in `cached_target_rgba` / `cached_target_oklab`,
     /// so video keyframes automatically invalidate the caches.
     cached_target_fingerprint: u64,
-    /// True when the loaded ONNX weights were trained on OKLab channel-9 error maps.
+    /// True when channel 9 carries the OKLab error: an OKLab model, or the
+    /// `*_v3.onnx` model under OKLab scoring.
     uses_oklab_model: bool,
     config: NeuralProposalConfig,
 }
@@ -174,20 +231,39 @@ impl NeuralProposalModel {
         models_dir.join(PEAKS_MODEL).is_file() && models_dir.join(BRUSH_ENCODER_MODEL).is_file()
     }
 
-    /// Returns true if either standard or OKLab MobPainter ONNX files exist in `models_dir`.
-    pub fn models_present(models_dir: &Path) -> bool {
-        Self::standard_models_present(models_dir) || Self::oklab_models_present(models_dir)
+    /// Returns true if the MobPainter v3 ONNX pair, serving both metrics, exists in `models_dir`.
+    pub fn v3_models_present(models_dir: &Path) -> bool {
+        models_dir.join(PEAKS_MODEL_V3).is_file() && models_dir.join(BRUSH_ENCODER_MODEL_V3).is_file()
     }
 
-    /// Load `brush_encoder*.onnx` and `mob_painter_peaks*.onnx` from `models_dir`,
-    /// preferring OKLab v2 models when `config.prefer_oklab` is true and they exist,
-    /// using ONNX Runtime / DirectML DLLs from `runtime_dir`, and precompute brush
-    /// embeddings `Z` for `shapes` once.
+    /// Returns true if the v4 mob model exists in `models_dir`.
+    pub fn v4_models_present(models_dir: &Path) -> bool {
+        models_dir.join(PEAKS_MODEL_V4).is_file() && models_dir.join(GROUPS_V4).is_file()
+    }
+
+    /// Returns true if the AllPainter pair exists in `models_dir`.
+    pub fn allpainter_present(models_dir: &Path) -> bool {
+        models_dir.join(PEAKS_MODEL_ALL).is_file() && models_dir.join(BRUSH_ENCODER_MODEL_ALL).is_file()
+    }
+
+    /// Returns true if any MobPainter ONNX pair exists in `models_dir`.
+    pub fn models_present(models_dir: &Path) -> bool {
+        Self::allpainter_present(models_dir)
+            || Self::v4_models_present(models_dir)
+            || Self::v3_models_present(models_dir)
+            || Self::standard_models_present(models_dir)
+            || Self::oklab_models_present(models_dir)
+    }
+
+    /// Load a MobPainter network from `models_dir` (see `ModelChoice`), using
+    /// ONNX Runtime / DirectML DLLs from `runtime_dir`, and precompute brush
+    /// embeddings `Z` for `shapes` (loaded from `sources`) once.
     pub fn load(
         runtime_dir: &Path,
         models_dir: &Path,
         canvas_size: (u32, u32),
         shapes: &[ShapeLayer],
+        sources: &[PathBuf],
         shape_resolution: u32,
         config: NeuralProposalConfig,
     ) -> Result<Self, String> {
@@ -197,30 +273,63 @@ impl NeuralProposalModel {
         let n_brushes = shapes.len();
         let geom = NetGeometry::for_canvas(canvas_size);
 
-        let (brush_file, net_file, uses_oklab_model) =
-            if config.prefer_oklab && Self::oklab_models_present(models_dir) {
+        let v4_groups = if config.tinted || !Self::v4_models_present(models_dir) {
+            None
+        } else {
+            v4_groups(&models_dir.join(GROUPS_V4), &sources[..n_brushes])?
+        };
+        // v3 learned only mobs in original colors: every brush is a mob of an export.
+        let mob_set = || {
+            !config.tinted
+                && crate::io::mob_library::scene_mapping(&sources[..n_brushes])
+                    .is_ok_and(|rows| rows.iter().all(|row| !row["entity_type"].is_null()))
+        };
+        let family = match config.model {
+            ModelChoice::Auto if v4_groups.is_some() => Family::V4,
+            ModelChoice::Auto if Self::v3_models_present(models_dir) && mob_set() => Family::V3,
+            ModelChoice::Auto if Self::allpainter_present(models_dir) => Family::AllPainter,
+            ModelChoice::Auto if Self::v3_models_present(models_dir) => Family::V3,
+            ModelChoice::Auto => Family::Legacy,
+            ModelChoice::V3 => Family::V3,
+            ModelChoice::V4 if v4_groups.is_some() => Family::V4,
+            ModelChoice::V4 => return Err("MobPainter v4 needs a mob set in original colors".into()),
+            ModelChoice::AllPainter => Family::AllPainter,
+        };
+        let (brush_file, net_file, uses_oklab_model) = match family {
+            Family::V4 => (GROUPS_V4, PEAKS_MODEL_V4, config.prefer_oklab),
+            // Tinted strokes were labelled in BT.709 only: their color is solved anyway.
+            Family::AllPainter => (BRUSH_ENCODER_MODEL_ALL, PEAKS_MODEL_ALL, config.prefer_oklab && !config.tinted),
+            Family::V3 => (BRUSH_ENCODER_MODEL_V3, PEAKS_MODEL_V3, config.prefer_oklab),
+            Family::Legacy if config.prefer_oklab && Self::oklab_models_present(models_dir) => {
                 (BRUSH_ENCODER_MODEL_OKLAB, PEAKS_MODEL_OKLAB, true)
-            } else if Self::standard_models_present(models_dir) {
-                (BRUSH_ENCODER_MODEL, PEAKS_MODEL, false)
-            } else if Self::oklab_models_present(models_dir) {
+            }
+            Family::Legacy if Self::standard_models_present(models_dir) => (BRUSH_ENCODER_MODEL, PEAKS_MODEL, false),
+            Family::Legacy if Self::oklab_models_present(models_dir) => {
                 (BRUSH_ENCODER_MODEL_OKLAB, PEAKS_MODEL_OKLAB, true)
-            } else {
-                (BRUSH_ENCODER_MODEL, PEAKS_MODEL, false)
-            };
+            }
+            Family::Legacy => (BRUSH_ENCODER_MODEL, PEAKS_MODEL, false),
+        };
 
         log::info!(
-            "MobPainter: loading {} + {} (oklab_model={})",
+            "MobPainter: loading {} + {} (oklab_model={}, tinted={})",
             brush_file,
             net_file,
-            uses_oklab_model
+            uses_oklab_model,
+            config.tinted
         );
 
+        let (group_members, rows) = match v4_groups.filter(|_| family == Family::V4) {
+            Some((members, embeddings)) => (Some(members), Ok(embeddings)),
+            None => (None, Err(())),
+        };
+        let n_rows = group_members.as_ref().map_or(n_brushes, Vec::len);
         // DirectML spends most of a session's creation compiling it, so the
         // brush encoder (run once, then dropped to free VRAM) and the proposal
         // network compile side by side.
         let (brush_embeddings, net) = std::thread::scope(|scope| {
-            let encoder = scope.spawn(|| {
-                encode_brushes_once(runtime_dir, &models_dir.join(brush_file), shapes, shape_resolution)
+            let encoder = scope.spawn(|| match rows {
+                Ok(embeddings) => Ok(embeddings),
+                Err(()) => encode_brushes_once(runtime_dir, &models_dir.join(brush_file), shapes, shape_resolution),
             });
             let net = ort_session(
                 runtime_dir,
@@ -230,7 +339,7 @@ impl NeuralProposalModel {
                     ("w", geom.net_w),
                     ("h4", geom.net_h / STRIDE),
                     ("w4", geom.net_w / STRIDE),
-                    ("n_brushes", n_brushes),
+                    ("n_brushes", n_rows),
                 ],
             );
             let embeddings = encoder
@@ -239,20 +348,37 @@ impl NeuralProposalModel {
             (embeddings, net)
         });
         let (brush_embeddings, net) = (brush_embeddings?, net?);
-        if brush_embeddings.len() != n_brushes * EMBED_DIM {
+        if brush_embeddings.len() != n_rows * EMBED_DIM {
             return Err(format!(
                 "MobPainter: expected {} brush embedding floats, got {}",
-                n_brushes * EMBED_DIM,
+                n_rows * EMBED_DIM,
                 brush_embeddings.len()
             ));
         }
 
+        let channels = match family {
+            Family::Legacy => 10,
+            Family::V3 | Family::V4 => 11,
+            Family::AllPainter => 12,
+        };
+        let plane = geom.net_h * geom.net_w;
+        let mut input_buf = vec![0.0; channels * plane];
+        // The flag planes never change; the per-step fill leaves them alone.
+        if channels > 10 && uses_oklab_model {
+            input_buf[10 * plane..11 * plane].fill(1.0);
+        }
+        if channels > 11 && config.tinted {
+            input_buf[11 * plane..].fill(1.0);
+        }
         Ok(Self {
             net,
             brush_embeddings,
             num_brushes: n_brushes,
+            group_members,
+            family,
             geom,
-            input_buf: vec![0.0; 10 * geom.net_h * geom.net_w],
+            input_buf,
+            channels,
             cell_weight: Vec::new(),
             downscaler: geom.downscaled.then(|| {
                 Downscaler::new((geom.canvas_w, geom.canvas_h), (geom.net_w as u32, geom.net_h as u32))
@@ -276,6 +402,16 @@ impl NeuralProposalModel {
 
     pub fn uses_oklab_model(&self) -> bool {
         self.uses_oklab_model
+    }
+
+    /// The loaded network, for logs.
+    pub fn family_name(&self) -> &'static str {
+        match self.family {
+            Family::Legacy => "v1/v2",
+            Family::V3 => "v3",
+            Family::V4 => "v4",
+            Family::AllPainter => "AllPainter v1",
+        }
     }
 
     /// Generate neural candidate proposals for the current `(canvas_rgba, generator.target_pixels())`,
@@ -337,7 +473,7 @@ impl NeuralProposalModel {
         fill_cell_weights(&mut self.cell_weight, self.geom, generator);
 
         let input_tensor = TensorRef::from_array_view((
-            [1usize, 10, self.geom.net_h, self.geom.net_w],
+            [1usize, self.channels, self.geom.net_h, self.geom.net_w],
             &*self.input_buf,
         ))
         .map_err(|e| e.to_string())?;
@@ -346,8 +482,9 @@ impl NeuralProposalModel {
             &*self.cell_weight,
         ))
         .map_err(|e| e.to_string())?;
+        // One row per brush, or per mob group for v4.
         let brush_tensor = TensorRef::from_array_view((
-            [self.num_brushes, EMBED_DIM],
+            [self.brush_embeddings.len() / EMBED_DIM, EMBED_DIM],
             &*self.brush_embeddings,
         ))
         .map_err(|e| e.to_string())?;
@@ -356,18 +493,31 @@ impl NeuralProposalModel {
             .net
             .run(ort::inputs![input_tensor, weight_tensor, brush_tensor])
             .map_err(|e| e.to_string())?;
+        let (geom_shape, geom) = outputs[2].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
         let peaks = Peaks {
             score: outputs[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1,
             index: outputs[1].try_extract_tensor::<i64>().map_err(|e| e.to_string())?.1,
-            geom: outputs[2].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1,
+            geom,
+            geom_dims: geom_shape[1] as usize,
             logits: outputs[3].try_extract_tensor::<f32>().map_err(|e| e.to_string())?.1,
         };
 
         let mask = generator.allowed_brush_mask(self.num_brushes);
+        // v4 picks a group: any allowed look stands for it until the recolor.
+        let (row_brush, row_allowed): (Vec<u32>, Vec<bool>) = match &self.group_members {
+            None => ((0..self.num_brushes as u32).collect(), mask),
+            Some(groups) => groups
+                .iter()
+                .map(|members| match members.iter().find(|&&b| mask[b as usize]) {
+                    Some(&b) => (b, true),
+                    None => (members[0], false),
+                })
+                .unzip(),
+        };
         let mut proposals = decode_peaks(
             &peaks,
-            self.num_brushes,
-            &mask,
+            &row_brush,
+            &row_allowed,
             shape_penalties,
             self.geom,
             generator,
@@ -516,7 +666,8 @@ impl Downscaler {
     }
 }
 
-/// Fill `[1, 10, net_h, net_w]` matching `compositor.py::build_proposal_input` and `mse_eval.wgsl`.
+/// Fill the first 10 planes of the input, matching `compositor.py::build_proposal_input`
+/// and `mse_eval.wgsl`.
 fn fill_proposal_input(
     out: &mut [f32],
     target_rgba: &[u8],
@@ -658,10 +809,41 @@ struct Peaks<'a> {
     score: &'a [f32],
     /// Flat `(anchor, row, col)` cell of each peak.
     index: &'a [i64],
-    /// `[K, 5]` raw `(dx, dy, d_log_scale, cos_r, sin_r)`.
+    /// `[K, geom_dims]` raw `(dx, dy, d_log_scale, cos_r, sin_r[, log_aspect])`.
     geom: &'a [f32],
-    /// `[K, N]` unscaled `q · Z^T`.
+    geom_dims: usize,
+    /// `[K, N]` unscaled `q · Z^T`, one column per embedding row.
     logits: &'a [f32],
+}
+
+/// v4 embedding rows for a brush set: the brushes of each mob group present,
+/// and that group's embedding. None when a brush's group is not in the table.
+fn v4_groups(path: &Path, sources: &[PathBuf]) -> Result<Option<(Vec<Vec<u32>>, Vec<f32>)>, String> {
+    #[derive(serde::Deserialize)]
+    struct Table {
+        groups: Vec<String>,
+        embeddings: Vec<Vec<f32>>,
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let table: Table = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut members: Vec<Vec<u32>> = Vec::new();
+    let mut rows: Vec<usize> = Vec::new();
+    for (brush, source) in sources.iter().enumerate() {
+        let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let key = super::brush_variants::group_key(stem);
+        let Some(row) = table.groups.iter().position(|g| g == key) else {
+            return Ok(None);
+        };
+        match rows.iter().position(|&r| r == row) {
+            Some(i) => members[i].push(brush as u32),
+            None => {
+                rows.push(row);
+                members.push(vec![brush as u32]);
+            }
+        }
+    }
+    let embeddings = rows.iter().flat_map(|&r| table.embeddings[r].iter().copied()).collect();
+    Ok(Some((members, embeddings)))
 }
 
 /// Peak weight per network cell: `sqrt` of the importance under the cell
@@ -691,8 +873,8 @@ fn fill_cell_weights(weights: &mut Vec<f32>, net_geom: NetGeometry, generator: &
 #[allow(clippy::too_many_arguments)]
 fn decode_peaks(
     peaks: &Peaks,
-    num_brushes: usize,
-    allowed_mask: &[bool],
+    row_brush: &[u32],
+    row_allowed: &[bool],
     shape_penalties: &[f32],
     net_geom: NetGeometry,
     generator: &CandidateGenerator,
@@ -705,25 +887,32 @@ fn decode_peaks(
     let (sx, sy) = net_geom.coord_scale();
     let scale_factor = 0.5 * (sx + sy);
     let anchor_log_scales = ANCHOR_SCALES.map(f32::ln);
-    let b_per_peak = cfg.brushes_per_peak.max(1).min(num_brushes);
+    let num_rows = row_brush.len();
+    let b_per_peak = cfg.brushes_per_peak.max(1).min(num_rows);
 
     let count = peaks.score.iter().take(cfg.top_k_peaks).take_while(|s| s.is_finite()).count();
     let mut proposals = Vec::with_capacity(count * b_per_peak);
-    let mut brush_scores: Vec<(f32, u32)> = Vec::with_capacity(num_brushes);
+    let mut brush_scores: Vec<(f32, u32)> = Vec::with_capacity(num_rows);
 
     for k in 0..count {
         let flat = peaks.index[k] as usize;
         let (a, cell) = (flat / hw, flat % hw);
         let (r, c) = (cell / w4, cell % w4);
-        let [dx, dy, d_log_s, cos_r, sin_r]: [f32; 5] =
-            peaks.geom[k * 5..k * 5 + 5].try_into().expect("5 geometry values per peak");
+        let g = &peaks.geom[k * peaks.geom_dims..(k + 1) * peaks.geom_dims];
+        let [dx, dy, d_log_s, cos_r, sin_r]: [f32; 5] = g[..5].try_into().expect("5 geometry values per peak");
 
         let x = (((c as f32 + 0.5 + dx) * STRIDE as f32) * sx)
             .clamp(0.0, (net_geom.canvas_w.saturating_sub(1)) as f32);
         let y = (((r as f32 + 0.5 + dy) * STRIDE as f32) * sy)
             .clamp(0.0, (net_geom.canvas_h.saturating_sub(1)) as f32);
-        let scale = ((anchor_log_scales[a] + d_log_s).exp() * scale_factor)
-            .clamp(settings.scale_min, settings.scale_max);
+        let scale = (anchor_log_scales[a] + d_log_s).exp() * scale_factor;
+        // The network's scale is the geometric mean of the two axes.
+        let half_log_aspect = match g.get(5) {
+            Some(&log_aspect) if settings.evolve_non_uniform_scale => 0.5 * log_aspect,
+            _ => 0.0,
+        };
+        let scale_y = (scale * half_log_aspect.exp()).clamp(settings.scale_min, settings.scale_max);
+        let scale = (scale * (-half_log_aspect).exp()).clamp(settings.scale_min, settings.scale_max);
         let rotation = if settings.evolve_rotation {
             sin_r.atan2(cos_r).rem_euclid(std::f32::consts::TAU)
         } else {
@@ -731,18 +920,19 @@ fn decode_peaks(
         };
 
         brush_scores.clear();
-        let logits = &peaks.logits[k * num_brushes..(k + 1) * num_brushes];
-        for (b, &dot) in logits.iter().enumerate() {
-            if !allowed_mask.get(b).copied().unwrap_or(true) {
+        let logits = &peaks.logits[k * num_rows..(k + 1) * num_rows];
+        for (row, &dot) in logits.iter().enumerate() {
+            if !row_allowed[row] {
                 continue;
             }
+            let brush = row_brush[row];
             // Gently discourage heavily penalized shapes when diversity_mode is on
             let penalty = if settings.diversity_mode {
-                0.05 * shape_penalties.get(b).copied().unwrap_or(0.0)
+                0.05 * shape_penalties.get(brush as usize).copied().unwrap_or(0.0)
             } else {
                 0.0
             };
-            brush_scores.push((dot - penalty, b as u32));
+            brush_scores.push((dot - penalty, brush));
         }
 
         if brush_scores.is_empty() {
@@ -759,7 +949,7 @@ fn decode_peaks(
         let use_orig = if settings.use_original_colors { 1.0 } else { 0.0 };
 
         for &(_, shape_index) in &brush_scores {
-            proposals.push(CandidateParams {
+            let mut proposal = CandidateParams {
                 shape_index,
                 x,
                 y,
@@ -769,14 +959,16 @@ fn decode_peaks(
                 g: cg,
                 b: cb,
                 alpha: 1.0,
-                scale_y: scale,
+                scale_y,
                 use_original_color: use_orig,
                 hue_shift: 0.0,
                 saturation_scale: 1.0,
                 brightness_scale: 1.0,
                 cover_layer: 0.0,
                 pattern_color: 0,
-            });
+            };
+            settings.keep_proportions(&mut proposal);
+            proposals.push(proposal);
         }
     }
 
@@ -839,7 +1031,7 @@ mod tests {
         let peak_geom = [0.25, -0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         // Brush 0 matches best, brush 1 next, brush 2 not at all.
         let logits = [1.0, 0.8, 0.0, 1.0, 0.8, 0.0];
-        let peaks = Peaks { score: &score, index: &index, geom: &peak_geom, logits: &logits };
+        let peaks = Peaks { score: &score, index: &index, geom: &peak_geom, geom_dims: 5, logits: &logits };
 
         let settings = Settings {
             use_original_colors: true,
@@ -855,7 +1047,7 @@ mod tests {
         let mask = [false, true, true];
         let props = decode_peaks(
             &peaks,
-            3,
+            &[0, 1, 2],
             &mask,
             &[],
             geom,
@@ -873,6 +1065,38 @@ mod tests {
         assert!((props[0].y - (5.5 - 0.5) * 4.0).abs() < 1e-4);
         assert!((props[0].scale - 0.75).abs() < 1e-4);
         assert!((props[0].rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn decode_peaks_stretches_only_when_allowed_and_maps_rows_to_brushes() {
+        let geom = NetGeometry::for_canvas((64, 64));
+        let w4 = geom.net_w / STRIDE;
+        let hw = (geom.net_h / STRIDE) * w4;
+        let score = [5.0];
+        let index = [(hw + 5 * w4 + 7) as i64];
+        // Anchor 1 (0.75), log_aspect = ln 4: scale_x = 0.375, scale_y = 1.5.
+        let peak_geom = [0.0, 0.0, 0.0, 1.0, 0.0, 4.0f32.ln()];
+        // Row 1 matches best; it stands for brush 7.
+        let logits = [0.2, 0.9];
+        let peaks = Peaks { score: &score, index: &index, geom: &peak_geom, geom_dims: 6, logits: &logits };
+        let target = vec![128u8; 64 * 64 * 4];
+        let cfg = NeuralProposalConfig { top_k_peaks: 1, brushes_per_peak: 1, ..NeuralProposalConfig::default() };
+
+        for (stretch, (scale, scale_y)) in [(true, (0.375, 1.5)), (false, (0.75, 0.75))] {
+            let settings = Settings {
+                use_original_colors: false,
+                evolve_non_uniform_scale: stretch,
+                scale_min: 0.05,
+                scale_max: 4.0,
+                ..Settings::default()
+            };
+            let gen = CandidateGenerator::new(settings.clone(), target.clone(), (64, 64));
+            let props = decode_peaks(&peaks, &[3, 7], &[true, true], &[], geom, &gen, &settings, cfg);
+            assert_eq!(props.len(), 1);
+            assert_eq!(props[0].shape_index, 7);
+            assert!((props[0].scale - scale).abs() < 1e-4, "{stretch}: {}", props[0].scale);
+            assert!((props[0].scale_y - scale_y).abs() < 1e-4, "{stretch}: {}", props[0].scale_y);
+        }
     }
 
     #[test]
@@ -949,6 +1173,7 @@ mod tests {
             &models_dir,
             size,
             &shapes,
+            &sources,
             settings.shape_resolution,
             NeuralProposalConfig::default(),
         )
@@ -1037,6 +1262,7 @@ mod tests {
             &models_dir,
             size,
             &shapes,
+            &sources,
             settings.shape_resolution,
             NeuralProposalConfig::default(),
         )

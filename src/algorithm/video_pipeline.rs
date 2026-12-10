@@ -49,6 +49,9 @@ pub struct PlacedShapeRecord {
     /// Score at the shape's first adaptation (negative = improvement), `None`
     /// before it. Not its placement score: nothing covered it then.
     pub birth_score: Option<f32>,
+    /// Score at the latest adaptation: what the shape adds to the picture.
+    /// `None` until the shape has adapted once.
+    pub score: Option<f32>,
 }
 
 /// Snapshot of a shape that died on the current keyframe - kept for one
@@ -120,6 +123,10 @@ pub struct VideoPipeline {
     pub use_grid: bool,
     /// Shapes first ride along with the motion under them, then adapt.
     pub use_flow: bool,
+    /// A full canvas trades its weakest shapes for stronger new ones.
+    pub swap_weak: bool,
+    /// Keyframes left to skip before the next swap search.
+    swap_idle: u32,
     /// Dense flow for riding along; block matching without it.
     optical_flow: Option<OpticalFlow>,
     /// Pixels of the latest keyframe, kept for the optical flow.
@@ -155,6 +162,8 @@ impl VideoPipeline {
             growth_converged: false,
             use_grid: false,
             use_flow: false,
+            swap_weak: false,
+            swap_idle: 0,
             optical_flow: None,
             previous_frame: None,
             grid: None,
@@ -187,6 +196,28 @@ impl VideoPipeline {
         self.previous_frame = self.optical_flow.is_some().then(|| frame.to_vec());
     }
 
+    /// Continues a run from a saved keyframe: `shapes` become the current
+    /// keyframe, `frame` its target.
+    pub fn restore(&mut self, shapes: Vec<(u64, CandidateParams)>, frame_index: u32, frame: &[u8], size: (u32, u32)) {
+        self.next_id = shapes.iter().map(|(id, _)| id + 1).max().unwrap_or(0);
+        self.shapes = shapes
+            .into_iter()
+            .map(|(id, params)| PlacedShapeRecord {
+                id,
+                params,
+                prev_params: params,
+                just_born: false,
+                birth_score: None,
+                score: None,
+            })
+            .collect();
+        self.dying.clear();
+        self.frame_index = frame_index;
+        self.growth_converged = false;
+        self.grid = None;
+        self.set_first_keyframe(frame, size);
+    }
+
     /// Record a shape placed by the hill climber during keyframe generation.
     pub fn record_placed_shape(&mut self, params: CandidateParams) {
         let id = self.next_id;
@@ -197,6 +228,7 @@ impl VideoPipeline {
             prev_params: params,             // First keyframe: prev = current
             just_born: self.frame_index > 0, // newborn on subsequent keyframes → fade in
             birth_score: None,
+            score: None,
         });
     }
 
@@ -382,7 +414,7 @@ impl VideoPipeline {
                     let anchor = anchors[index];
                     let mut candidates: Vec<CandidateParams> =
                         Vec::with_capacity(mutations_per_shape as usize + 2);
-                    if settings.video_recolor && !two_tone(&current) {
+                    if settings.video_recolor && !settings.move_only && !two_tone(&current) {
                         candidates.push(recolor_in_place(&anchor, generator));
                     }
                     candidates.push(anchor);
@@ -458,9 +490,16 @@ impl VideoPipeline {
                 // it already made on the previous keyframe.
                 let mut scores = scores.iter();
                 for ((&index, candidates), best) in level.iter().zip(&tried).zip(&mut best) {
+                    let current = old_shapes[index].params;
+                    // With `move_only`, every move costs a Happy Wheels trigger action.
+                    let move_cost = settings.move_cost
+                        * footprint_area(&current, gpu.canvas_size, gpu.shape_resolution) as f32;
                     for (candidate, &score) in candidates.iter().zip(scores.by_ref()) {
-                        let penalized =
+                        let mut penalized =
                             score + self.movement_penalty(&anchors[index], candidate, settings);
+                        if settings.move_only && (candidate.x != current.x || candidate.y != current.y) {
+                            penalized += move_cost;
+                        }
                         if penalized < best.2 {
                             *best = (*candidate, score, penalized);
                         }
@@ -504,6 +543,7 @@ impl VideoPipeline {
                         prev_params: record.params, // remember where we were last keyframe
                         just_born: false,
                         birth_score: Some(birth_score),
+                        score: Some(chosen_raw),
                     });
                 }
             }
@@ -572,6 +612,7 @@ impl VideoPipeline {
                     prev_params: reborn, // newborn: no motion, fade-in only
                     just_born: true,
                     birth_score: None,
+                    score: None,
                 });
             } else {
                 break;
@@ -616,8 +657,115 @@ impl VideoPipeline {
         generator: &mut CandidateGenerator,
         settings: &Settings,
     ) -> u32 {
+        self.grow_population_above(gpu, generator, settings, None).0
+    }
+
+    /// On a full canvas, evolve new shapes and let each take the slot of the
+    /// weakest adapted shape while it adds `swap_margin` times more. Content
+    /// that appears where no shape stands gets slots that would otherwise
+    /// stay with shapes polishing older details. Returns the shapes swapped.
+    pub fn swap_weakest(
+        &mut self,
+        gpu: &GpuContext,
+        generator: &mut CandidateGenerator,
+        settings: &Settings,
+    ) -> u32 {
+        if !self.swap_weak || (self.shapes.len() as u32) < settings.max_shapes {
+            return 0;
+        }
+        if self.swap_idle > 0 {
+            self.swap_idle -= 1;
+            return 0;
+        }
+        let limit = ((settings.max_shapes as f32 * settings.swap_share) as u32).max(1);
+        let Some(mut error) = self.canvas_error(gpu, generator, settings) else {
+            return 0;
+        };
+        let mut swapped = 0;
+        'search: while swapped < limit {
+            if !gpu.control.checkpoint() {
+                break;
+            }
+            let found = self.search(gpu, generator, settings, limit - swapped);
+            if found.is_empty() {
+                break;
+            }
+            for (candidate, score) in found {
+                let weakest = self
+                    .shapes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, shape)| shape.score.map(|score| (index, score)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                let Some((index, weak_score)) = weakest else {
+                    break 'search;
+                };
+                let good_enough = !settings.use_min_improvement || score < settings.min_improvement;
+                if !good_enough || score >= settings.swap_margin * weak_score.min(0.0) {
+                    break 'search;
+                }
+                let weak = self.shapes.remove(index);
+                self.shapes.push(PlacedShapeRecord {
+                    id: self.next_id,
+                    params: candidate,
+                    prev_params: candidate,
+                    just_born: true,
+                    birth_score: None,
+                    score: None,
+                });
+                self.grid = None;
+                self.rebuild_canvas(gpu);
+                // Scores ignore how removing a shape changes the ones around
+                // it; only a real drop of the whole canvas error counts.
+                let after = self.canvas_error(gpu, generator, settings).unwrap_or(f64::INFINITY);
+                if after > error * (1.0 - settings.swap_min_gain as f64 / 100.0) {
+                    self.shapes.pop();
+                    self.shapes.insert(index, weak);
+                    self.rebuild_canvas(gpu);
+                    break 'search;
+                }
+                error = after;
+                self.next_id += 1;
+                // It fades out from where it stood on the previous keyframe.
+                self.dying.push(DyingShape {
+                    id: weak.id,
+                    params: weak.prev_params,
+                });
+                swapped += 1;
+                if swapped >= limit {
+                    break 'search;
+                }
+            }
+        }
+        if swapped == 0 {
+            self.swap_idle = settings.swap_idle_keyframes;
+        }
+        swapped
+    }
+
+    /// Error of the whole canvas against the current target.
+    fn canvas_error(&self, gpu: &GpuContext, generator: &CandidateGenerator, settings: &Settings) -> Option<f64> {
+        let canvas = crate::io::output::read_canvas_image(gpu).ok()?;
+        Some(super::canvas_error::total_error(
+            canvas.as_raw(),
+            generator.target_pixels(),
+            settings.scoring_luma_weight(),
+            settings.oklab_scoring,
+        ))
+    }
+
+    /// `grow_population` that stops after placing the first shape scoring
+    /// above `floor`. Returns the shapes added and whether it stopped so.
+    fn grow_population_above(
+        &mut self,
+        gpu: &GpuContext,
+        generator: &mut CandidateGenerator,
+        settings: &Settings,
+        floor: Option<f32>,
+    ) -> (u32, bool) {
         let mut added: u32 = 0;
         let mut consecutive_rejections: u32 = 0;
+        let mut weak = false;
 
         // Pruning hidden shapes leaves the picture as it was, so a frame that
         // already rejected `max_rejections` shapes in a row would do so again.
@@ -658,8 +806,13 @@ impl VideoPipeline {
                     prev_params: candidate, // newborn: no motion, fade-in only
                     just_born: true,
                     birth_score: None,
+                    score: None,
                 });
                 added += 1;
+                if floor.is_some_and(|floor| score > floor) {
+                    weak = true;
+                    break;
+                }
             }
             if added > before {
                 gpu.control.placed.store(
@@ -674,9 +827,12 @@ impl VideoPipeline {
                 u64::from(consecutive_rejections),
                 std::sync::atomic::Ordering::Relaxed,
             );
+            if weak {
+                break;
+            }
         }
 
-        added
+        (added, weak)
     }
 
     /// Counts this population's recolored mobs against `max_dyed_share`.
@@ -757,48 +913,62 @@ impl VideoPipeline {
         max_passes: u32,
     ) -> u32 {
         let mut total_removed: u32 = 0;
-        for _ in 0..max_passes {
+        for pass in 0..max_passes {
             if !gpu.control.checkpoint() {
                 break;
             }
-            // Scan at a coarse resolution: for the "is this shape visible at
-            // all?" test this is plenty, and the scan runs ~16× faster.
-            let params: Vec<CandidateParams> =
-                self.shapes.iter().map(|s| s.params).collect();
-            let hidden = super::visibility::find_hidden_shapes(
-                gpu.canvas_size,
-                masks,
-                &params,
-                4,
-            );
-            if hidden.is_empty() {
+            let removed = self.remove_hidden(gpu, masks);
+            if removed == 0 {
                 break;
             }
-            // `hidden` is top-to-bottom (descending indices), so removing in
-            // that order never shifts earlier indices.
-            for &i in &hidden {
-                self.shapes.remove(i);
-            }
-            self.grid = None;
-            total_removed = total_removed.saturating_add(hidden.len() as u32);
-
-            // Rebuild the canvas without the dead shapes before regrowth so
-            // the climber evaluates replacements against the correct context.
-            self.rebuild_canvas(gpu);
-            gpu.control.placed.store(
-                self.shapes.len() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            total_removed = total_removed.saturating_add(removed);
 
             // Fill freed slots with freshly evolved shapes, exactly the way
             // keyframe rebirth does.
-            let added = self.grow_population(gpu, generator, settings);
+            let floor = if pass > 0 {
+                super::visibility::regrowth_floor(gpu, generator.target_pixels(), settings)
+            } else {
+                None
+            };
+            let (added, weak) = self.grow_population_above(gpu, generator, settings, floor);
+            if weak {
+                // No more regrowth, but nothing the last shapes hid may stay.
+                total_removed = total_removed.saturating_add(self.remove_hidden(gpu, masks));
+                break;
+            }
             if added == 0 {
                 // Nothing new can be placed - further passes won't help.
                 break;
             }
         }
         total_removed
+    }
+
+    /// Drop every shape fully covered by later ones and rebuild the canvas
+    /// without them. Returns how many were dropped.
+    fn remove_hidden(&mut self, gpu: &GpuContext, masks: &[super::visibility::AlphaMask]) -> u32 {
+        // Scan at a coarse resolution: for the "is this shape visible at
+        // all?" test this is plenty, and the scan runs ~16× faster.
+        let params: Vec<CandidateParams> = self.shapes.iter().map(|s| s.params).collect();
+        let hidden = super::visibility::find_hidden_shapes(gpu.canvas_size, masks, &params, 4);
+        if hidden.is_empty() {
+            return 0;
+        }
+        // `hidden` is top-to-bottom (descending indices), so removing in
+        // that order never shifts earlier indices.
+        for &i in &hidden {
+            self.shapes.remove(i);
+        }
+        self.grid = None;
+
+        // Rebuild the canvas without the dead shapes before regrowth so
+        // the climber evaluates replacements against the correct context.
+        self.rebuild_canvas(gpu);
+        gpu.control.placed.store(
+            self.shapes.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        hidden.len() as u32
     }
 
     /// Rebuild the canvas from scratch using the current ordered shape list.
@@ -931,7 +1101,10 @@ impl VideoPipeline {
             parent.brightness_scale
         };
 
-        CandidateParams {
+        if settings.move_only {
+            return CandidateParams { x: new_x, y: new_y, ..*parent };
+        }
+        let mut child = CandidateParams {
             shape_index: parent.shape_index,
             x: new_x,
             y: new_y,
@@ -948,7 +1121,9 @@ impl VideoPipeline {
             brightness_scale: new_brightness_scale,
             cover_layer: 0.0,
             pattern_color: parent.pattern_color,
-        }
+        };
+        settings.keep_proportions(&mut child);
+        child
     }
 
     /// Calculate movement penalty based on how far a shape moved from its previous position.
@@ -1139,6 +1314,23 @@ pub fn lerp_params(a: &CandidateParams, b: &CandidateParams, t: f32) -> Candidat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_sets_ids_and_state() {
+        let mut pipeline = VideoPipeline::new();
+        let p = CandidateParams {
+            shape_index: 0, x: 1.0, y: 2.0, rotation: 0.0, scale: 1.0, scale_y: 1.0,
+            r: 0.0, g: 0.0, b: 0.0, alpha: 1.0, use_original_color: 1.0, hue_shift: 0.0,
+            saturation_scale: 1.0, brightness_scale: 1.0, cover_layer: 0.0, pattern_color: 0,
+        };
+        pipeline.restore(vec![(4, p), (17, p)], 3, &[0u8; 16], (2, 2));
+        assert_eq!(pipeline.frame_index, 3);
+        assert_eq!(pipeline.shapes.iter().map(|s| s.id).collect::<Vec<_>>(), [4, 17]);
+        assert!(pipeline.shapes.iter().all(|s| !s.just_born && s.prev_params.x == s.params.x));
+        pipeline.record_placed_shape(p);
+        assert_eq!(pipeline.shapes[2].id, 18);
+        assert!(pipeline.shapes[2].just_born);
+    }
+
     use super::*;
 
     #[test]
@@ -1607,6 +1799,29 @@ mod tests {
             );
             assert_eq!(parent.rotation, 0.0);
         }
+    }
+
+    #[test]
+    fn move_only_mutations_change_nothing_but_position() {
+        let settings = Settings {
+            move_only: true,
+            video_recolor: true,
+            evolve_opacity: true,
+            evolve_non_uniform_scale: true,
+            ..Settings::default()
+        };
+        let generator =
+            CandidateGenerator::new(settings.clone(), vec![180; 64 * 64 * 4], (64, 64));
+        let parent = p(20.0, 20.0, 1.5, 1.0, 0.7);
+        let mut rng = SmallRng::seed_from_u64(0);
+        let mut moved = false;
+        for _ in 0..100 {
+            let child = VideoPipeline::create_local_mutation(&mut rng, &parent, (64, 64), &generator, &settings, 1.0);
+            moved |= child.x != parent.x || child.y != parent.y;
+            let still = CandidateParams { x: parent.x, y: parent.y, ..child };
+            assert_eq!(bytemuck::bytes_of(&still), bytemuck::bytes_of(&parent));
+        }
+        assert!(moved);
     }
 
     #[test]
