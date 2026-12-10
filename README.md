@@ -14,21 +14,21 @@ The algorithm evolves a population of shape candidates through tournament select
 
 ### Key Features
 
-- **Evolutionary algorithm** — tournament selection, mutations and multi-generation refinement.
-- **GPU-accelerated** — compute shaders evaluate thousands of candidates in parallel.
-- **Custom shapes** — use any image as a brush: circles, splashes, leaves, logos, memes, video frames.
-- **Temporal coherence for video** — shapes are not redrawn from scratch every frame. They live on the canvas, move, rotate and scale to follow the video, and die only on harsh scene changes to make room for new ones.
-- **Frame interpolation** — intermediate frames make shapes glide between keyframes, fade in when born and fade out when they die.
-- **Shape libraries** — thumbnail libraries for targets and building blocks, with drag-and-drop, deletion and undo.
-- **Shape sets from video** — cut frames from any clip into a brush set, optionally removing the background (plain color or U²-Net).
-- **Palette adaptation** — prepare a target so it matches the colors your original-color sprites can actually produce.
-- **Brightness priority** — optional BT.709 luma/chroma scoring that favors light and shadow over exact hue.
-- **Minecraft playback** — export vanilla mob models as brushes, then replay the result in-game with real mobs.
-- **Shape diversity mode** — stops the algorithm from overusing a few favorite brushes.
-- **Built-in settings UI** — English/Russian interface with sliders, toggles and named presets.
-- **Progress GIF** — optionally save an animated GIF of the creation process.
-- **Audio-preserving video** — the source soundtrack is kept in the rendered MP4.
-- **Broad format support** — images: PNG, JPG/JPEG, WebP, BMP, GIF (first frame), TIFF, TGA, ICO, QOI, PNM and more. Videos: anything FFmpeg can read (MP4, MOV, MKV, AVI, WebM, WMV, …). Video output is always MP4.
+- **Evolutionary algorithm** - tournament selection, mutations and multi-generation refinement.
+- **GPU-accelerated** - compute shaders evaluate thousands of candidates in parallel.
+- **Custom shapes** - use any image as a brush: circles, splashes, leaves, logos, memes, video frames.
+- **Temporal coherence for video** - shapes are not redrawn from scratch every frame. They live on the canvas, move, rotate and scale to follow the video, and die only on harsh scene changes to make room for new ones.
+- **Frame interpolation** - intermediate frames make shapes glide between keyframes, fade in when born and fade out when they die.
+- **Shape libraries** - thumbnail libraries for targets and building blocks, with drag-and-drop, deletion and undo.
+- **Shape sets from video** - cut frames from any clip into a brush set, optionally removing the background (plain color or U²-Net).
+- **Palette adaptation** - prepare a target so it matches the colors your original-color sprites can actually produce.
+- **Brightness priority** - optional BT.709 luma/chroma scoring that favors light and shadow over exact hue.
+- **Minecraft playback** - export vanilla mob models as brushes, then replay the result in-game with real mobs.
+- **Shape diversity mode** - stops the algorithm from overusing a few favorite brushes.
+- **Built-in settings UI** - English/Russian interface with sliders, toggles and named presets.
+- **Progress GIF** - optionally save an animated GIF of the creation process.
+- **Audio-preserving video** - the source soundtrack is kept in the rendered MP4.
+- **Broad format support** - images: PNG, JPG/JPEG, WebP, BMP, GIF (first frame), TIFF, TGA, ICO, QOI, PNM and more. Videos: anything FFmpeg can read (MP4, MOV, MKV, AVI, WebM, WMV, …). Video output is always MP4.
 
 ### Requirements
 
@@ -55,13 +55,13 @@ cargo run --release
 
 TeekasFigure opens on the **Settings screen**. One window has two screens: Settings → Generation.
 
-- **Language** — switch between English and Russian (top right). The choice is remembered.
-- **1. What to recreate** — the target library. Add files with **+ Add images / videos…** and click a thumbnail to select it. One target is generated at a time.
-- **2. Building blocks** — the shape library. **+ Add photos…** copies the originals and prepares grayscale brushes with their transparency preserved. Original-color mode uses the colored originals.
-- **Parameters** — every setting is a slider (click to type an exact number) or a toggle, grouped into collapsible sections. Options that don't apply grey out automatically.
-- **Presets** — save the current configuration under a name, load it later or delete it. Stored as `presets/*.toml`.
-- **Save settings.toml** — write the form to `settings.toml` without starting.
-- **▶ Start** — validate the settings, save them and begin generation.
+- **Language** - switch between English and Russian (top right). The choice is remembered.
+- **1. What to recreate** - the target library. Add files with **+ Add images / videos…** and click a thumbnail to select it. One target is generated at a time.
+- **2. Building blocks** - the shape library. **+ Add photos…** copies the originals and prepares grayscale brushes with their transparency preserved. Original-color mode uses the colored originals.
+- **Parameters** - every setting is a slider (click to type an exact number) or a toggle, grouped into collapsible sections. Options that don't apply grey out automatically.
+- **Presets** - save the current configuration under a name, load it later or delete it. Stored as `presets/*.toml`.
+- **Save settings.toml** - write the form to `settings.toml` without starting.
+- **▶ Start** - validate the settings, save them and begin generation.
 
 The add buttons open the standard Windows Explorer dialog with Ctrl/Shift multi-selection. You can also drag several files into the window and choose where they go. Name clashes get unique names; external originals are never modified.
 
@@ -100,9 +100,9 @@ cargo run --release --example prepare_shapes -- raw_shapes input_shapes
 
 In **Building blocks**, press **Create set from video…**, pick a video, then set **From**, **Until** and **Capture every, seconds**. For example, `2:00` → `3:00` every `2` seconds gives about 30 pictures. The end time is excluded; an empty end means the end of the clip. Choose a maximum frame size and a background mode:
 
-- **Keep background** — the whole frame.
-- **Remove plain background** — removes the dominant edge-connected color; good for silhouette clips like Bad Apple.
-- **AI foreground (U²-Net)** — extracts the main object locally with [U²-Net](https://github.com/xuebinqin/U-2-Net) via [ONNX Runtime](https://onnxruntime.ai/). Complex scenes may need cleanup.
+- **Keep background** - the whole frame.
+- **Remove plain background** - removes the dominant edge-connected color; good for silhouette clips like Bad Apple.
+- **AI foreground (U²-Net)** - extracts the main object locally with [U²-Net](https://github.com/xuebinqin/U-2-Net) via [ONNX Runtime](https://onnxruntime.ai/). Complex scenes may need cleanup.
 
 Transparent margins can be cropped and solid-color frames skipped. The new set is selected automatically and stored in `frame_sets/<name>/`. A checkbox can also select the same video as the generation target.
 
@@ -118,7 +118,7 @@ AI mode looks for `models/u2net.onnx` or `models/u2netp.onnx` next to the execut
 
 When you build a picture from original-color sprites, the result can only contain colors those sprites have. Select a target and a sprite set, then press **Optimize for selected sprite set** under the target library.
 
-The app extracts a palette from the visible sprite pixels and prepares a new target: light edge-preserving smoothing, a little extra contrast, mild desaturation and mapping to the palette with optional dithering. **Palette adaptation controls** set the strength of each step, the palette size (1–256) and the dither cell size. The result is saved as a new `_palette.png` / `_palette.mp4` next to the original, which is never overwritten.
+The app extracts a palette from the visible sprite pixels and prepares a new target: light edge-preserving smoothing, a little extra contrast, mild desaturation and mapping to the palette with optional dithering. **Palette adaptation controls** set the strength of each step, the palette size (1-256) and the dither cell size. The result is saved as a new `_palette.png` / `_palette.mp4` next to the original, which is never overwritten.
 
 Videos keep one palette and one fixed pattern for the whole clip, so there is no flicker. Intermediate videos are encoded losslessly with `libx264rgb`, so FFmpeg must include that encoder, and the files can be large.
 
@@ -193,7 +193,7 @@ All parameters are written to `settings.toml` on first launch. The easiest way t
 #### ⚙️ Basic Settings
 | Parameter | Description |
 |-----------|-------------|
-| **`batch_size`** | Initial population size per search (1–4096). |
+| **`batch_size`** | Initial population size per search (1-4096). |
 | **`max_shapes`** | Maximum number of shapes on the canvas. In video mode it is the target population size. |
 | **`mutations_per_frame`** | Target placements per worker cycle; the UI refreshes independently. |
 | **`max_texture_size`** | Maximum resolution the input is downscaled to. |
@@ -209,7 +209,7 @@ All parameters are written to `settings.toml` on first launch. The easiest way t
 | **`target_fps`** | Framerate the input video is resampled to before processing. Output FPS is higher with interpolation. |
 | **`scene_change_tolerance`** | Shape "death" threshold (-10.0 to 10.0). A shape that makes its region worse than this per pixel dies and is reborn. **Negative values** are strict: a shape must actively improve its area to survive. |
 | **`interpolation_steps`** | Interpolated frames between keyframes. `0` disables. Output FPS = `target_fps × (steps + 1)`. |
-| **`video_recolor`** | `false` (default) — a shape keeps its color for the whole video. `true` — shapes recolor to each new frame (can wash out detail). |
+| **`video_recolor`** | `false` (default) - a shape keeps its color for the whole video. `true` - shapes recolor to each new frame (can wash out detail). |
 | **`mutations_per_shape`** | Local move/scale attempts a shape gets to adapt to a new frame. |
 | **`displacement_weight`** | Penalty for moving a shape; keeps shapes in place and prevents jitter. |
 | **`preserve_audio`** | Keep the source audio track in the rendered MP4 (`true` by default). |
@@ -218,9 +218,9 @@ All parameters are written to `settings.toml` on first launch. The easiest way t
 | Parameter | Description |
 |-----------|-------------|
 | **`save_progress_gif`** | Save `<name>_process.gif` next to the result (`false` by default). |
-| **`gif_fps`** | GIF playback speed (1–50). |
-| **`gif_frames`** | Approximate number of captured frames, spread across the process (2–2000). |
-| **`gif_max_width`** | Maximum GIF width in pixels; larger canvases are downscaled (16–2048). |
+| **`gif_fps`** | GIF playback speed (1-50). |
+| **`gif_frames`** | Approximate number of captured frames, spread across the process (2-2000). |
+| **`gif_max_width`** | Maximum GIF width in pixels; larger canvases are downscaled (16-2048). |
 
 #### 🧬 Evolution
 | Parameter | Description |
@@ -250,4 +250,4 @@ All parameters are written to `settings.toml` on first launch. The easiest way t
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT - see [LICENSE](LICENSE).
