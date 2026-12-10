@@ -5,6 +5,8 @@ import net.minecraft.text.Text;
 
 public final class Participant {
     public static final String PREFIX = "[TeekasFigure:";
+    /** Largest mob scale; mobs render bigger than vanilla allows through the scale mixins. */
+    public static final float MAX_SCALE = 256.0F;
     private static final Participant.Info UNOWNED = new Participant.Info(false, 1.0F, 1.0F, false, "");
 
     public Participant() {
@@ -53,7 +55,7 @@ public final class Participant {
     }
 
     private static float safeScale(float scale) {
-        return Float.isFinite(scale) && scale > 0.0F && scale <= 64.0F ? scale : 1.0F;
+        return Float.isFinite(scale) && scale > 0.0F && scale <= MAX_SCALE ? scale : 1.0F;
     }
 
     public static boolean owned(Entity entity) {

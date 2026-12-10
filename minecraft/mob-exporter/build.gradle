@@ -3,7 +3,7 @@ plugins {
     id 'maven-publish'
 }
 
-version = '0.2.0'
+version = '0.3.1'
 group = 'dev.teekasfigure'
 base { archivesName = 'teekasfigure-mob-tools' }
 
@@ -69,4 +69,5 @@ tasks.register('verifyPlayback', JavaExec) {
     mainClass = 'dev.teekasfigure.verify.PlaybackRegressionCheck'
     systemProperty 'java.awt.headless', 'true'
     if (project.hasProperty('scenePath')) { systemProperty 'scenePath', project.property('scenePath') }
+    if (project.hasProperty('comparePaths')) { systemProperty 'comparePaths', project.property('comparePaths') }
 }

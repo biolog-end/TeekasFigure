@@ -32,4 +32,7 @@ pub enum AppError {
 
     #[error("FFmpeg error: {0}")]
     Ffmpeg(String),
+
+    #[error("Cannot continue the last scene / Нельзя продолжить последнюю сцену: {0}")]
+    Resume(String),
 }

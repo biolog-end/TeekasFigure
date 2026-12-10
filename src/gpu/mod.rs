@@ -2,6 +2,7 @@
 
 pub mod context;
 pub mod pipelines;
+pub mod static_pipeline;
 
 pub use context::GpuContext;
 pub use pipelines::CompositePipeline;

@@ -37,6 +37,12 @@ class SyntheticBatch:
     shape_index: torch.Tensor  # [B, M] int64
     gain: torch.Tensor  # [B, M] exact positive delta-error reduction
     valid: torch.Tensor  # [B, M] bool
+    oklab: bool = False  # the metric of `gain`; one per batch
+    # Brush folder and tinted flag `shape_index` points into; None is the default mob set.
+    brush_key: Optional[Tuple[str, bool]] = None
+    scale_y: Optional[torch.Tensor] = None  # [B, M]; None means uniform scale
+    # The strokes could stretch (`evolve_non_uniform_scale`), so their aspect is a label.
+    stretch: bool = False
 
 
 class SyntheticStrokeGenerator:

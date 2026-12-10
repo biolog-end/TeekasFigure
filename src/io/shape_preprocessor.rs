@@ -97,27 +97,9 @@ pub fn load_with_sources(
     let mut sources = Vec::new();
 
     for path in &shape_paths {
-        let budget = crate::monitor::available_memory() / 3;
-        let opened = match variants::layer_capture(path).filter(|_| preserve_color) {
-            Some(layer) => open_two_tone(path, &layer, budget),
-            None => super::shape_conversion::open_bounded(path, budget).map_err(|e| e.to_string()),
-        };
-        match opened {
+        match open_brush(path, preserve_color) {
             Ok(img) => {
-                let resized = img.resize_exact(
-                    shape_resolution,
-                    shape_resolution,
-                    FilterType::Triangle, // bilinear interpolation
-                );
-
-                let rgba = resized.to_rgba8();
-                let pixels = if preserve_color {
-                    convert_to_color_alpha(&rgba, shape_resolution)
-                } else {
-                    convert_to_grayscale_alpha(&rgba, shape_resolution)
-                };
-
-                layers.push(ShapeLayer { pixels });
+                layers.push(brush_layer(&img, shape_resolution, preserve_color));
                 sources.push(path.clone());
             }
             Err(e) => {
@@ -133,6 +115,62 @@ pub fn load_with_sources(
     }
 
     Ok((layers, sources))
+}
+
+/// The brush image at its own size; a two-tone brush comes encoded with its layers.
+pub fn open_brush(path: &Path, preserve_color: bool) -> Result<image::DynamicImage, String> {
+    let budget = crate::monitor::available_memory() / 3;
+    match variants::layer_capture(path).filter(|_| preserve_color) {
+        Some(layer) => open_two_tone(path, &layer, budget),
+        None => super::shape_conversion::open_bounded(path, budget).map_err(|e| e.to_string()),
+    }
+}
+
+/// Resize an RGBA8 image using premultiplied alpha so transparent black margins
+/// never bleed into opaque/antialiased edges and create dark outlines.
+fn resize_premultiplied(img: &image::DynamicImage, resolution: u32) -> image::RgbaImage {
+    let src = img.to_rgba8();
+    if src.width() == resolution && src.height() == resolution {
+        return src;
+    }
+    let (w, h) = src.dimensions();
+    let mut premul = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(w, h);
+    for (dst, px) in premul.pixels_mut().zip(src.pixels()) {
+        let [r, g, b, a] = px.0;
+        let a16 = u16::from(a);
+        *dst = image::Rgba([
+            u16::from(r) * a16,
+            u16::from(g) * a16,
+            u16::from(b) * a16,
+            a16 * 255,
+        ]);
+    }
+    let resized = image::imageops::resize(&premul, resolution, resolution, FilterType::Triangle);
+    let mut out = image::RgbaImage::new(resolution, resolution);
+    for (dst, px) in out.pixels_mut().zip(resized.pixels()) {
+        let [rp, gp, bp, ap] = px.0;
+        let a_out = ((u32::from(ap) + 127) / 255).min(255) as u8;
+        if ap == 0 || a_out == 0 {
+            *dst = image::Rgba([0, 0, 0, 0]);
+        } else {
+            let ap32 = u32::from(ap);
+            let half = ap32 / 2;
+            let unpremul = |c: u16| ((u32::from(c) * 255 + half) / ap32).min(255) as u8;
+            *dst = image::Rgba([unpremul(rp), unpremul(gp), unpremul(bp), a_out]);
+        }
+    }
+    out
+}
+
+/// The brush as a square layer of `resolution` texels.
+pub fn brush_layer(img: &image::DynamicImage, resolution: u32, preserve_color: bool) -> ShapeLayer {
+    let rgba = resize_premultiplied(img, resolution);
+    let pixels = if preserve_color {
+        convert_to_color_alpha(&rgba, resolution)
+    } else {
+        convert_to_grayscale_alpha(&rgba, resolution)
+    };
+    ShapeLayer { pixels }
 }
 
 /// A two-tone brush from its capture and the one that splits it into layers.
@@ -331,5 +369,31 @@ mod tests {
             }
             _ => panic!("Expected VramBudget error"),
         }
+    }
+
+    #[test]
+    fn resizing_brush_preserves_white_edges_without_dark_halo() {
+        // White circle on transparent-black margin, downscaled 128 -> 64.
+        let mut src = image::RgbaImage::from_pixel(128, 128, image::Rgba([0, 0, 0, 0]));
+        for y in 0..128 {
+            for x in 0..128 {
+                let dx = x as f32 - 63.5;
+                let dy = y as f32 - 63.5;
+                if dx * dx + dy * dy <= 48.0 * 48.0 {
+                    src.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+                }
+            }
+        }
+        let layer = brush_layer(&image::DynamicImage::ImageRgba8(src), 64, false);
+        let mut partial_alpha = 0usize;
+        for px in layer.pixels.chunks_exact(4) {
+            if px[3] > 0 {
+                assert_eq!(px[0], 255, "dark halo detected on antialiased edge: {px:?}");
+                if px[3] < 255 {
+                    partial_alpha += 1;
+                }
+            }
+        }
+        assert!(partial_alpha > 0, "expected antialiased edge texels");
     }
 }

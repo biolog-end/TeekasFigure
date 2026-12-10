@@ -22,14 +22,13 @@ use crate::types::StepResult;
 
 const SNAPSHOTS: [u32; 6] = [10, 30, 100, 200, 300, 500];
 
-fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
+pub(crate) fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name)
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
 
-/// RGB RMSE and the scoring's weighted RMSE, both in 0..255 units.
 /// BENCH_SWAP=1: children may swap to a similar brush.
 pub(crate) fn similar_from_env(
     shapes: &[crate::types::ShapeLayer],
@@ -56,54 +55,7 @@ pub(crate) fn read_importance(path: &std::path::Path, size: (u32, u32)) -> Optio
     Some(std::sync::Arc::new(weights))
 }
 
-/// OKLab of an 8-bit sRGB color.
-pub(crate) fn oklab(rgb: [u8; 3]) -> [f64; 3] {
-    let lin = rgb.map(|c| {
-        let c = f64::from(c) / 255.0;
-        if c > 0.04045 { ((c + 0.055) / 1.055).powf(2.4) } else { c / 12.92 }
-    });
-    let mix = |m: [f64; 3], v: [f64; 3]| m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
-    let root = [
-        [0.4122214708, 0.5363325363, 0.0514459929],
-        [0.2119034982, 0.6806995451, 0.1073969566],
-        [0.0883024619, 0.2817188376, 0.6299787005],
-    ]
-    .map(|m| mix(m, lin).cbrt());
-    [
-        [0.2104542553, 0.7936177850, -0.0040720468],
-        [1.9779984951, -2.4285922050, 0.4505937099],
-        [0.0259040371, 0.7827717662, -0.8086757660],
-    ]
-    .map(|m| mix(m, root))
-}
-
-pub(crate) fn errors(canvas: &[u8], target: &[u8], luma_weight: f32, oklab_scoring: bool) -> (f64, f64) {
-    let (mut rgb, mut weighted) = (0.0_f64, 0.0_f64);
-    for (c, t) in canvas.chunks_exact(4).zip(target.chunks_exact(4)) {
-        let d = [0, 1, 2].map(|i| (f64::from(c[i]) - f64::from(t[i])) / 255.0);
-        let plain = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-        rgb += plain;
-        weighted += if oklab_scoring {
-            let (a, b) = (oklab([c[0], c[1], c[2]]), oklab([t[0], t[1], t[2]]));
-            let d = [0, 1, 2].map(|i| a[i] - b[i]);
-            let w = f64::from(luma_weight);
-            6.0 * (w * d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / (w + 2.0)
-        } else if luma_weight <= 0.0 {
-            plain
-        } else {
-            let w = f64::from(luma_weight);
-            let y = 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
-            let cb = (d[2] - y) / 1.8556;
-            let cr = (d[0] - y) / 1.5748;
-            3.0 * (w * y * y + cb * cb + cr * cr) / (w + 2.0)
-        };
-    }
-    let pixels = (canvas.len() / 4) as f64;
-    (
-        (rgb / pixels / 3.0).sqrt() * 255.0,
-        (weighted / pixels / 3.0).sqrt() * 255.0,
-    )
-}
+pub(crate) use crate::algorithm::canvas_error::{errors, oklab};
 
 enum Method {
     Evolution(HillClimber, CandidateGenerator),
@@ -151,12 +103,10 @@ fn bench_image() {
     let size = target.dimensions();
     target.save(out.join("target.png")).unwrap();
     let target = target.into_raw();
-    let shapes_dir = crate::io::library::shape_root(&base, settings.shape_set.as_deref()).join(
-        if settings.use_original_colors {
-            "raw_shapes"
-        } else {
-            "input_shapes"
-        },
+    let shapes_dir = crate::io::library::shape_dir(
+        &base,
+        settings.shape_set.as_deref(),
+        settings.use_original_colors,
     );
     let (shapes, sources) = crate::io::shape_preprocessor::load_with_sources(
         &shapes_dir,
@@ -165,6 +115,7 @@ fn bench_image() {
         2048,
     )
     .unwrap();
+    let settings = Settings { uniform_brushes: crate::io::happy_wheels::uniform_brushes(&sources), ..settings };
     let variants =
         crate::algorithm::brush_variants::BrushVariants::load(&sources, &shapes, &settings);
     let similar = similar_from_env(&shapes, &settings, luma_weight, &variants);
@@ -237,6 +188,9 @@ fn bench_image() {
                         max_strokes: env_or("NEURAL_STROKES", def_ncfg.max_strokes),
                         island_share: env_or("NEURAL_ISLAND_SHARE", def_ncfg.island_share),
                         refine_step_scale: env_or("NEURAL_STEP", def_ncfg.refine_step_scale),
+                        tinted: !settings.use_original_colors,
+                        // NEURAL_MODEL=auto|v3|v4|allpainter
+                        model: env_or("NEURAL_MODEL", def_ncfg.model),
                         ..def_ncfg
                     };
                     let neural = crate::algorithm::NeuralProposalModel::load(
@@ -244,6 +198,7 @@ fn bench_image() {
                         &models_dir,
                         size,
                         &shapes,
+                        &sources,
                         settings.shape_resolution,
                         ncfg,
                     )
@@ -285,6 +240,7 @@ fn bench_image() {
         let mut csv = std::fs::File::create(out.join(format!("{name}.csv"))).unwrap();
         writeln!(csv, "seconds,shapes,rgb_rmse,weighted_rmse").unwrap();
         let mut shapes_placed = 0u32;
+        let mut placed = Vec::new();
         let mut last = (0.0, 0.0);
         while solver_seconds < time_limit {
             let step_started = Instant::now();
@@ -311,7 +267,10 @@ fn bench_image() {
             gpu.device.poll(wgpu::Maintain::Wait);
             solver_seconds += step_started.elapsed().as_secs_f64();
             match result {
-                StepResult::Accepted(_) => shapes_placed += 1,
+                StepResult::Accepted(shape) => {
+                    placed.push((u64::from(shapes_placed), shape));
+                    shapes_placed += 1;
+                }
                 StepResult::Rejected => continue,
                 StepResult::Completed => break,
                 StepResult::Error(message) => panic!("{message}"),
@@ -332,6 +291,11 @@ fn bench_image() {
         let canvas = crate::io::output::read_canvas_image(&gpu).unwrap();
         last = errors(canvas.as_raw(), &target, luma_weight, settings.oklab_scoring);
         canvas.save(out.join(format!("{name}_final.png"))).unwrap();
+        if let Some(brushes) = crate::io::happy_wheels::brushes(&sources) {
+            let resolution = settings.shape_resolution;
+            let level = crate::io::happy_wheels::level_xml(&brushes, [size.0, size.1], [placed], resolution, 1.0);
+            std::fs::write(out.join(format!("{name}_{}", crate::io::happy_wheels::LEVEL_FILE)), &level.xml).unwrap();
+        }
         eprintln!(
             "  {name:9}: {shapes_placed:4} shapes in {solver_seconds:7.1}s | rgb rmse {:.2} weighted {:.2}",
             last.0, last.1
@@ -366,8 +330,10 @@ fn bench_image_search() {
     let target = image.to_rgba8();
     let size = target.dimensions();
     let target = target.into_raw();
-    let shapes_dir = crate::io::library::shape_root(&base, settings.shape_set.as_deref()).join(
-        if settings.use_original_colors { "raw_shapes" } else { "input_shapes" },
+    let shapes_dir = crate::io::library::shape_dir(
+        &base,
+        settings.shape_set.as_deref(),
+        settings.use_original_colors,
     );
     let (shapes, sources) = crate::io::shape_preprocessor::load_with_sources(
         &shapes_dir,
@@ -452,8 +418,10 @@ fn bench_grid_staleness() {
     );
     let target = image.to_rgba8();
     let size = target.dimensions();
-    let shapes_dir = crate::io::library::shape_root(&base, settings.shape_set.as_deref()).join(
-        if settings.use_original_colors { "raw_shapes" } else { "input_shapes" },
+    let shapes_dir = crate::io::library::shape_dir(
+        &base,
+        settings.shape_set.as_deref(),
+        settings.use_original_colors,
     );
     let (shapes, _) = crate::io::shape_preprocessor::load_with_sources(
         &shapes_dir,
@@ -505,8 +473,10 @@ fn bench_realized_gain() {
     let target = image.to_rgba8();
     let size = target.dimensions();
     let target = target.into_raw();
-    let shapes_dir = crate::io::library::shape_root(&base, settings.shape_set.as_deref()).join(
-        if settings.use_original_colors { "raw_shapes" } else { "input_shapes" },
+    let shapes_dir = crate::io::library::shape_dir(
+        &base,
+        settings.shape_set.as_deref(),
+        settings.use_original_colors,
     );
     let (shapes, _) = crate::io::shape_preprocessor::load_with_sources(
         &shapes_dir,

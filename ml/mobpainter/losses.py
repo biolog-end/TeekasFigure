@@ -10,8 +10,8 @@ import torch
 import torch.nn.functional as F
 
 from .brushes import BrushSet
-from .compositor import eval_delta_error
-from .model import MobPainter
+from .compositor import eval_delta_error, solve_tinted_color
+from .model import MAX_LOG_ASPECT, MobPainter, split_aspect
 from .synthetic import SyntheticBatch
 
 
@@ -41,6 +41,7 @@ def build_dense_targets(
         gain_map: `[B, A, H4, W4]` Gaussian-splatted `log1p(gain)` targets
         pos_b, pos_a, pos_r, pos_c: `[P]` indices of all valid positive strokes
         gt_dx, gt_dy, gt_dlog_s, gt_cos, gt_sin, gt_shape_idx, gt_gain: `[P]` targets
+        gt_log_aspect: `[P]` `log(scale_y / scale)`; scales are their geometric mean
     """
     dev = batch.x.device
     B, M = batch.x.shape
@@ -58,6 +59,12 @@ def build_dense_targets(
     gain = batch.gain[pos_b, pos_m]
 
     log_s = torch.log(scale.clamp(min=1.0e-5))
+    gt_log_aspect = torch.zeros_like(log_s)
+    if batch.scale_y is not None:
+        log_sy = torch.log(batch.scale_y[pos_b, pos_m].clamp(min=1.0e-5))
+        gt_log_aspect = (log_sy - log_s).clamp(-MAX_LOG_ASPECT, MAX_LOG_ASPECT)
+        log_s = 0.5 * (log_s + log_sy)
+        scale = torch.exp(log_s)
     # Nearest anchor in log-scale space
     pos_a = torch.argmin(
         (log_s.unsqueeze(1) - anchor_log_scales.view(1, A)).abs(), dim=1
@@ -103,6 +110,7 @@ def build_dense_targets(
         "gt_dlog_s": gt_dlog_s,
         "gt_cos": gt_cos,
         "gt_sin": gt_sin,
+        "gt_log_aspect": gt_log_aspect,
         "gt_shape_idx": shape_idx,
         "gt_log_gain": gt_log_gain,
         "gt_gain": gain,
@@ -211,6 +219,15 @@ def compute_stage1_loss(
         pred_geo_nb[:, 3] * gt_cos[nb_p] + pred_geo_nb[:, 4] * gt_sin[nb_p]
     ).clamp(-1.0, 1.0)
     loss_rot = (nb_w * (1.0 - cos_sim_nb)).sum() / w_norm
+    # Only strokes that could stretch say what aspect fits; uniform ones say nothing.
+    loss_aspect = torch.zeros((), device=gain_pred.device)
+    if model.cfg.aspect_output and batch.stretch:
+        loss_aspect = (
+            nb_w
+            * F.smooth_l1_loss(
+                pred_geo_nb[:, 5], targets["gt_log_aspect"][nb_p], beta=0.2, reduction="none"
+            )
+        ).sum() / w_norm
 
     pred_q_nb = query_pred[nb_b, nb_a, :, nb_r, nb_c]
     logits_nb = model.match_brushes(pred_q_nb, brush_embeddings)
@@ -222,7 +239,7 @@ def compute_stage1_loss(
     total = (
         w.gain * loss_gain
         + w.xy * loss_xy
-        + w.scale * loss_scale
+        + w.scale * (loss_scale + loss_aspect)
         + w.rot * loss_rot
         + w.brush * loss_brush
     )
@@ -249,6 +266,7 @@ def compute_stage1_loss(
             "loss_xy": float(loss_xy.item()),
             "loss_scale": float(loss_scale.item()),
             "loss_rot": float(loss_rot.item()),
+            "loss_aspect": float(loss_aspect.item()),
             "loss_brush": float(loss_brush.item()),
             "top1_acc": top1_acc,
             "top5_acc": top5_acc,
@@ -273,17 +291,27 @@ def evaluate_delta_e_recovery(
     *,
     luma_weight: float = 1.0,
     use_oklab: bool = False,
+    group_brushes: Optional[torch.Tensor] = None,
+    tinted: bool = False,
 ) -> Dict[str, float]:
-    """End-to-end validation metric: render top-1 decoded proposal and measure real `ΔE` gain."""
+    """End-to-end validation metric: render top-1 decoded proposal and measure real `ΔE` gain.
+
+    With `group_brushes` (`[G]` brush index per group) the model picks groups,
+    and each is rendered as that brush. Tinted strokes take their best color."""
     from .compositor import build_proposal_input
 
     model_was_training = model.training
     model.eval()
     device = batch.target.device
     brushes = brush_set.textures.to(device)
-    z = model.encode_brushes(brush_set.encoder_textures.to(device))
+    z = model.brush_embeddings(brush_set.encoder_textures.to(device))
     x_in = build_proposal_input(
-        batch.target, batch.canvas, luma_weight=luma_weight, use_oklab=use_oklab
+        batch.target,
+        batch.canvas,
+        luma_weight=luma_weight,
+        use_oklab=use_oklab,
+        metric_plane=model.cfg.metric_input,
+        tinted=tinted if model.cfg.tinted_input else None,
     )
     gain, geom, query = model.canvas_net(x_in)
     H, W = batch.target.shape[-2:]
@@ -293,6 +321,8 @@ def evaluate_delta_e_recovery(
 
     # Render top-1 predicted proposal (for non-two-tone directly; two-tone rendered white/white baseline)
     pred_idx = props.shape_index[:, 0]
+    if group_brushes is not None:
+        pred_idx = group_brushes[pred_idx]
     is_two_tone = torch.tensor(
         [brush_set.meta[int(i)].is_two_tone for i in pred_idx.cpu().tolist()],
         device=device,
@@ -303,18 +333,36 @@ def evaluate_delta_e_recovery(
         torch.full_like(props.x[:, 0], 2.0),
         torch.full_like(props.x[:, 0], 1.0),
     )
+    scale_x = scale_y = props.scale[:, 0]
+    if batch.stretch:
+        scale_x, scale_y = split_aspect(props.scale[:, 0], props.log_aspect[:, 0])
+    color = None
+    if tinted:
+        mode = torch.zeros_like(props.x[:, 0])
+        color = solve_tinted_color(
+            batch.canvas,
+            batch.target,
+            brushes[pred_idx],
+            props.x[:, 0],
+            props.y[:, 0],
+            scale_x,
+            props.rotation[:, 0],
+            scale_y=scale_y,
+        )
     delta_e = eval_delta_error(
         canvas_rgb=batch.canvas,
         target_rgb=batch.target,
         shape_rgba=brushes[pred_idx],
         x=props.x[:, 0],
         y=props.y[:, 0],
-        scale=props.scale[:, 0],
+        scale=scale_x,
+        scale_y=scale_y,
         rotation=props.rotation[:, 0],
         use_original_color=mode,
+        color_rgb=color,
         luma_weight=luma_weight,
         use_oklab=use_oklab,
-        sampling="bilinear",
+        sampling="nearest",
     )
     real_gain = (-delta_e).clamp(min=0.0)
     max_gt_gain = batch.gain.amax(dim=1).clamp(min=1.0e-5)

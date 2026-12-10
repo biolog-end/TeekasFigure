@@ -162,6 +162,29 @@ pub fn import_set(base: &Path, source: &Path, resolution: u32) -> Result<Importe
     result
 }
 
+/// Inspect a shape-set root folder: returns `Some(view)` when `raw_shapes/` is
+/// non-empty and every raw shape image maps to a real mob in `mob_mapping.json`.
+pub fn detect_mob_set(root: &Path) -> Option<MobView> {
+    let raw = super::library::scan(&root.join("raw_shapes"), false);
+    if raw.is_empty() {
+        return None;
+    }
+    let mapping = read_mapping(root).ok()?;
+    let view = MobView::parse(&mapping["view"]).ok()?;
+    let entries = mapping["entries"].as_array()?;
+    let mapped: HashSet<&str> = entries
+        .iter()
+        .filter(|row| !row["entity_type"].is_null())
+        .filter_map(|row| row["source_name"].as_str())
+        .collect();
+    let all_mobs = raw.iter().all(|path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| mapped.contains(name))
+    });
+    all_mobs.then_some(view)
+}
+
 pub fn scene_mapping(sources: &[PathBuf]) -> Result<Vec<Value>, String> {
     let mut packages = HashMap::<PathBuf, Option<Value>>::new();
     sources.iter().enumerate().map(|(index, source)| {

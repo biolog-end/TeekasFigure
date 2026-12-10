@@ -115,7 +115,7 @@ impl BrushTally {
                     self.frames,
                     language.t(
                         "Shapes are per keyframe on average, shares are of all keyframes.",
-                        "Фигур — в среднем на кадр, доля — от всех кадров."
+                        "Фигур - в среднем на кадр, доля - от всех кадров."
                     )
                 )
             } else {

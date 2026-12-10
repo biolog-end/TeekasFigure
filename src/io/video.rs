@@ -4,6 +4,18 @@ use std::process::{Child, Command, Stdio};
 
 use crate::error::AppError;
 
+/// Frame size the decoder delivers for a `size` video under `max_size`.
+pub fn fit_size(size: [u32; 2], max_size: u32) -> [u32; 2] {
+    let ratio = (max_size as f64 / size[0].max(size[1]) as f64).min(1.0);
+    size.map(|v| ((v as f64 * ratio) as u32).max(1))
+}
+
+/// Decoded frame size of the video at `input` under `max_size`.
+pub fn scaled_size(input: &Path, max_size: u32) -> Result<[u32; 2], AppError> {
+    let info = VideoProcessor::probe_video(input)?;
+    Ok(fit_size([info.width, info.height], max_size))
+}
+
 /// Processes video files using FFmpeg for decode and encode.
 ///
 /// Spawns an FFmpeg decode process that outputs raw RGBA frames to stdout,
@@ -62,10 +74,19 @@ impl VideoProcessor {
         target_fps: u32,
         max_size: u32,
     ) -> Result<Self, AppError> {
+        Self::new_scaled_from(input, output, target_fps, max_size, 0)
+    }
+
+    /// Like `new_scaled`, but the first frame returned is resampled frame `start_frame`.
+    pub fn new_scaled_from(
+        input: &Path,
+        output: &Path,
+        target_fps: u32,
+        max_size: u32,
+        start_frame: u64,
+    ) -> Result<Self, AppError> {
         let mut info = Self::probe_video(input)?;
-        let ratio = (max_size as f64 / info.width.max(info.height) as f64).min(1.0);
-        info.width = ((info.width as f64 * ratio) as u32).max(1);
-        info.height = ((info.height as f64 * ratio) as u32).max(1);
+        [info.width, info.height] = fit_size([info.width, info.height], max_size);
         if u64::from(info.width) * u64::from(info.height) * 16
             > crate::monitor::available_memory() / 3
         {
@@ -73,7 +94,9 @@ impl VideoProcessor {
                 "Video frame exceeds memory budget / Слишком большой кадр".into(),
             ));
         }
-        let decoder = Self::spawn_decoder_scaled(input, target_fps, info.width, info.height)?;
+        let start_seconds = start_frame as f64 / target_fps.max(1) as f64;
+        let decoder =
+            Self::spawn_decoder_scaled(input, target_fps, info.width, info.height, start_seconds)?;
         // Use target_fps for the output as well
         let output_fps = target_fps as f64;
 
@@ -206,7 +229,13 @@ impl VideoProcessor {
             .ok_or_else(|| AppError::Ffmpeg("Input path contains invalid UTF-8".to_string()))?;
 
         // Get video stream info: width, height, r_frame_rate, nb_frames
-        let output = Command::new("ffprobe")
+        let mut command = Command::new("ffprobe");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let output = command
             .args([
                 "-v",
                 "quiet",
@@ -336,6 +365,7 @@ impl VideoProcessor {
         target_fps: u32,
         width: u32,
         height: u32,
+        start_seconds: f64,
     ) -> Result<Child, AppError> {
         let input_str = input
             .to_str()
@@ -343,7 +373,11 @@ impl VideoProcessor {
 
         let fps_filter = format!("fps={},scale={}:{}", target_fps, width, height);
 
-        Command::new("ffmpeg")
+        let mut command = Command::new("ffmpeg");
+        if start_seconds > 0.0 {
+            command.args(["-ss", &format!("{start_seconds:.6}")]);
+        }
+        command
             .args([
                 "-i",
                 input_str,
@@ -490,5 +524,32 @@ mod regression_tests {
         assert_eq!(decoder.next_frame().unwrap().len(), 7 * 4 * 4);
         assert_eq!(decoder.next_frame().unwrap().len(), 7 * 4 * 4);
         assert!(decoder.next_frame().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg; run explicitly"]
+    fn decoder_started_mid_video_matches_a_full_decode() {
+        // A frame counter: frame n has gray level 4·n. Sources at and above the target rate.
+        for rate in [10, 25] {
+            let temp = tempfile::tempdir().unwrap();
+            let input = temp.path().join("count.mkv");
+            let status = Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i",
+                    &format!("color=c=black:s=16x16:r={rate},geq=lum='4*N':cb=128:cr=128"),
+                    "-frames:v", &(rate * 2).to_string(), "-c:v", "ffv1"])
+                .arg(&input)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let out = temp.path().join("o.mp4");
+            let mut full = VideoProcessor::new_scaled(&input, &out, 10, 16).unwrap();
+            let frames: Vec<_> = std::iter::from_fn(|| full.next_frame()).collect();
+            let mut from = VideoProcessor::new_scaled_from(&input, &out, 10, 16, 11).unwrap();
+            let first = from.next_frame().unwrap();
+            let diff = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u32).max().unwrap();
+            assert!(diff(&first, &frames[11]) <= 2, "rate {rate}: {} vs {}", first[0], frames[11][0]);
+            let rest = 1 + std::iter::from_fn(|| from.next_frame()).count();
+            assert_eq!(rest, frames.len() - 11, "rate {rate}");
+        }
     }
 }

@@ -105,6 +105,10 @@ neural_proposals = true
 # and squash (e.g. a circle can become an ellipse, a square a rectangle) during evolution.
 evolve_non_uniform_scale = false
 
+# Longest side over shortest side a stretched shape may reach (>= 1). Default 4.
+# Thin slivers cover little area, so the error barely charges them, yet they stand out.
+max_aspect = 4.0
+
 # --- Real-color mode evolution (only used when use_original_colors = true) ---
 
 # Evolve the HUE of the shapes' original colors (true/false). Default false.
@@ -136,6 +140,30 @@ video_recolor = false
 # most of the improvement it was placed for (false). Default false. Fewer mob
 # replacements in Minecraft exports at some cost in quality.
 fewer_replacements = false
+
+# On a full canvas, trade the weakest shapes for stronger new ones, so content that
+# appears where no shape stands (a second line of text) still gets shapes. Default true.
+swap_weak = true
+# A new shape is tried in the weakest one's slot only when it adds this many times
+# more (1.0 or more). Default 1.5.
+swap_margin = 1.5
+# A swap is kept only if the whole frame's error drops by at least this many percent.
+# Default 0.05.
+swap_min_gain = 0.05
+# Largest share of max_shapes one keyframe may swap (0.0–1.0). Default 0.05.
+swap_share = 0.05
+# After a keyframe without swaps, this many keyframes skip the swap search. Default 2.
+swap_idle_keyframes = 2
+
+# Once placed, a video shape only moves: its brush, size, rotation, color and opacity
+# stay as they were born. Default false. A Happy Wheels level of letters then plays the
+# video by sliding them, instead of storing every frame.
+move_only = false
+
+# With move_only, the error a move must win back per pixel of the shape (0.0–1.0).
+# Every move is one trigger action in a Happy Wheels level: higher = fewer moves and
+# a smaller level, slightly lower quality; past ~0.02 shapes die instead of moving.
+move_cost = 0.01
 
 # Largest share of max_shapes that may be recolored mobs (dyed sheep and shulkers,
 # tinted tropical fish), 0.0–1.0; 1.0 = no limit. Past it, such mobs are placed in
@@ -213,7 +241,62 @@ diversity_decay_enabled = true
 
 # Amount by which other shapes' penalties decrease per placement (0.0–10.0)
 diversity_decay_amount = 0.01
+
+# --- Video Mode & Static Screen Mode ---
+
+# Video engine mode: "adaptive" (frame-by-frame moving shapes) or "static_screen"
+# (stationary shapes whose opacity switches across frames).
+video_mode = "adaptive"
+
+# How static_screen splits a video into chunks: "scene_cuts", "whole_video", or "fixed_window".
+static_chunk_mode = "scene_cuts"
+
+# Chunk length in frames when static_chunk_mode = "fixed_window" (10–2000).
+static_chunk_frames = 180
+
+# Scene-cut sensitivity (lost block share, 0.15–0.95) when static_chunk_mode = "scene_cuts".
+static_scene_cut_threshold = 0.45
+
+# Penalty per opacity switch in equivalent full-contrast pixels (0.0–100.0).
+# 0 = maximum accuracy; higher = fewer toggles and less flicker.
+static_switch_penalty = 2.0
+
+# Number of evenly spaced opacity levels when evolve_opacity = true (2–20).
+# 2 = binary on/off (0%/100%), 5 = 0/25/50/75/100%, etc.
+static_opacity_levels = 5
+
+# Analytically refine the constant RGB color of tinted shapes across their active frames.
+static_color_refine = true
+
+# Every 10 placed shapes, re-solve each shape's timeline against the shapes placed over
+# it; shapes left with no visible frame free their slots. About 8% slower.
+static_backfit = false
 "#;
+
+/// How video generation represents frames over time.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoMode {
+    /// Classic frame-by-frame adaptive video mode (shapes move, mutate, die and respawn).
+    #[default]
+    Adaptive,
+    /// Static screen mode: a fixed layered stack of stationary shapes whose opacity
+    /// turns on/off (or varies) over time across the chunk/video.
+    StaticScreen,
+}
+
+/// How StaticScreen mode partitions a video into optimization chunks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StaticChunkMode {
+    /// Automatically split on detected scene cuts (also capped by VRAM budget).
+    #[default]
+    SceneCuts,
+    /// Optimize the entire video as one shared dictionary (splits only if VRAM requires).
+    WholeVideo,
+    /// Fixed-size windows of `static_chunk_frames` frames.
+    FixedWindow,
+}
 
 /// All configurable parameters loaded from settings.toml.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -278,6 +361,8 @@ pub struct Settings {
     /// Allow non-uniform (per-axis) scaling so shapes can stretch/squash along a single axis (true)
     /// or only scale uniformly (false).
     pub evolve_non_uniform_scale: bool,
+    /// Longest over shortest side a stretched shape may reach.
+    pub max_aspect: f32,
     /// Evolve the hue of shapes' original colors (only in real-color mode). Default false.
     pub evolve_hue: bool,
     /// Evolve the saturation of shapes' original colors (only in real-color mode). Default false.
@@ -289,6 +374,20 @@ pub struct Settings {
     pub video_recolor: bool,
     /// Replace a shape only when it makes its region worse, not when it is merely worn out.
     pub fewer_replacements: bool,
+    /// On a full canvas, trade the weakest shapes for stronger new ones.
+    pub swap_weak: bool,
+    /// How many times more a new shape must add than the weakest one to try its slot.
+    pub swap_margin: f32,
+    /// Percent the whole frame's error must drop for a swap to stay.
+    pub swap_min_gain: f32,
+    /// Largest share of `max_shapes` one keyframe may swap.
+    pub swap_share: f32,
+    /// Keyframes to skip the swap search after one without swaps.
+    pub swap_idle_keyframes: u32,
+    /// Once placed, a video shape only moves; everything else stays as it was born.
+    pub move_only: bool,
+    /// With `move_only`, the error a move must win back per pixel of the shape.
+    pub move_cost: f32,
     /// Largest share of `max_shapes` that may be recolored mobs; 1.0 = no limit.
     pub max_dyed_share: f32,
     /// Llamas may wear carpets in any color.
@@ -330,6 +429,26 @@ pub struct Settings {
     pub diversity_decay_enabled: bool,
     /// Amount by which other shapes' penalties decrease per placement.
     pub diversity_decay_amount: f32,
+    /// Video engine mode: adaptive (moving shapes per frame) or static screen (stationary toggle shapes).
+    pub video_mode: VideoMode,
+    /// How StaticScreen partitions the video into chunks.
+    pub static_chunk_mode: StaticChunkMode,
+    /// Chunk length in frames when `static_chunk_mode == StaticChunkMode::FixedWindow`.
+    pub static_chunk_frames: u32,
+    /// Lost-block threshold for automatic scene-cut splitting in StaticScreen mode.
+    pub static_scene_cut_threshold: f32,
+    /// Cost per opacity state transition (in equivalent full-contrast pixels) in StaticScreen mode.
+    pub static_switch_penalty: f32,
+    /// Number of discrete opacity levels (including 0%) when `evolve_opacity = true` in StaticScreen mode.
+    pub static_opacity_levels: u32,
+    /// Analytically solve optimal constant RGB color of tinted shapes across their active frames.
+    pub static_color_refine: bool,
+    /// Every 10 placed shapes, re-solve their timelines against the shapes over them.
+    pub static_backfit: bool,
+    /// Per brush index, true when the brush may only scale uniformly (a Happy Wheels
+    /// circle). Comes from the loaded brush set, never from the settings file.
+    #[serde(skip)]
+    pub uniform_brushes: Vec<bool>,
 }
 
 impl Default for Settings {
@@ -362,11 +481,19 @@ impl Default for Settings {
             importance_map: false,
             neural_proposals: true,
             evolve_non_uniform_scale: false,
+            max_aspect: 4.0,
             evolve_hue: false,
             evolve_saturation: false,
             evolve_brightness: false,
             video_recolor: false,
             fewer_replacements: false,
+            swap_weak: true,
+            swap_margin: 1.5,
+            swap_min_gain: 0.05,
+            swap_share: 0.05,
+            swap_idle_keyframes: 2,
+            move_only: false,
+            move_cost: 0.01,
             max_dyed_share: 0.4,
             llama_carpet_colors: true,
             shulker_colors: true,
@@ -386,11 +513,40 @@ impl Default for Settings {
             diversity_penalty_increment: 0.1,
             diversity_decay_enabled: true,
             diversity_decay_amount: 0.01,
+            video_mode: VideoMode::Adaptive,
+            static_chunk_mode: StaticChunkMode::SceneCuts,
+            static_chunk_frames: 180,
+            static_scene_cut_threshold: 0.45,
+            static_switch_penalty: 2.0,
+            static_opacity_levels: 5,
+            static_color_refine: true,
+            static_backfit: false,
+            uniform_brushes: Vec::new(),
         }
     }
 }
 
 impl Settings {
+    /// Brings a stretched candidate within what its brush allows, keeping its area:
+    /// square for a brush that may only scale uniformly, else at most `max_aspect`.
+    pub fn keep_proportions(&self, c: &mut crate::types::CandidateParams) {
+        if c.scale == c.scale_y {
+            return;
+        }
+        let limit = if self.uniform_brushes.get(c.shape_index as usize) == Some(&true) {
+            1.0
+        } else {
+            self.max_aspect.max(1.0)
+        };
+        let aspect = c.scale_y / c.scale;
+        if aspect > limit || aspect < 1.0 / limit {
+            let side = (c.scale * c.scale_y).sqrt();
+            let half = aspect.clamp(1.0 / limit, limit).sqrt();
+            c.scale = side / half;
+            c.scale_y = side * half;
+        }
+    }
+
     /// Load settings from the given TOML file path, or create a default file if missing.
     ///
     /// - If the file does not exist, creates it with documented defaults and returns `Settings::default()`.
@@ -505,6 +661,10 @@ impl Settings {
             });
         }
         self.validate_f32("max_dyed_share", self.max_dyed_share, 0.0, 1.0)?;
+        self.validate_f32("move_cost", self.move_cost, 0.0, f32::MAX)?;
+        self.validate_f32("swap_margin", self.swap_margin, 1.0, f32::MAX)?;
+        self.validate_f32("swap_min_gain", self.swap_min_gain, 0.0, 100.0)?;
+        self.validate_f32("swap_share", self.swap_share, 0.0, 1.0)?;
         self.validate_f32(
             "displacement_weight",
             self.displacement_weight,
@@ -530,6 +690,20 @@ impl Settings {
             0.0,
             f32::MAX,
         )?;
+        self.validate_u32("static_chunk_frames", self.static_chunk_frames, 1, u32::MAX)?;
+        self.validate_f32(
+            "static_scene_cut_threshold",
+            self.static_scene_cut_threshold,
+            0.01,
+            1.0,
+        )?;
+        self.validate_f32(
+            "static_switch_penalty",
+            self.static_switch_penalty,
+            0.0,
+            f32::MAX,
+        )?;
+        self.validate_u32("static_opacity_levels", self.static_opacity_levels, 2, 101)?;
         if self.scale_min > self.scale_max
             || !(self.scale_max * self.shape_resolution as f32 * 2.0).is_finite()
         {
@@ -545,7 +719,7 @@ impl Settings {
             return Err(AppError::SettingsValidation {
                 name: name.to_string(),
                 value: value.to_string(),
-                range: format!("{min}–{max}"),
+                range: format!("{min}-{max}"),
             });
         }
         Ok(())
@@ -556,7 +730,7 @@ impl Settings {
             return Err(AppError::SettingsValidation {
                 name: name.to_string(),
                 value: value.to_string(),
-                range: format!("{min}–{max}"),
+                range: format!("{min}-{max}"),
             });
         }
         Ok(())
@@ -751,6 +925,7 @@ impl BuiltinPreset {
                 use_original_colors: true,
                 export_scene: true,
                 neural_proposals: true,
+                interpolation_steps: 0,
                 batch_size: 5000,
                 num_generations: 15,
                 ..base
@@ -760,6 +935,7 @@ impl BuiltinPreset {
                 export_scene: true,
                 // High-budget strong-selection evolution for maximum accuracy.
                 neural_proposals: false,
+                interpolation_steps: 0,
                 batch_size: 15000,
                 num_generations: 20,
                 ..base
@@ -768,6 +944,7 @@ impl BuiltinPreset {
                 use_original_colors: false,
                 export_scene: false,
                 neural_proposals: false,
+                interpolation_steps: 1,
                 batch_size: 5000,
                 num_generations: 15,
                 ..base
@@ -776,6 +953,7 @@ impl BuiltinPreset {
                 use_original_colors: false,
                 export_scene: false,
                 neural_proposals: false,
+                interpolation_steps: 1,
                 batch_size: 15000,
                 num_generations: 15,
                 ..base
@@ -784,11 +962,19 @@ impl BuiltinPreset {
     }
 
     /// Build this preset's `Settings` while keeping the user's selected GPU
-    /// adapter and active shape set intact.
+    /// adapter, active shape set, and video mode intact.
     pub fn apply_preserving(&self, current: &Settings) -> Settings {
         let mut s = self.settings();
         s.gpu_adapter = current.gpu_adapter.clone();
         s.shape_set = current.shape_set.clone();
+        s.video_mode = current.video_mode;
+        s.static_chunk_mode = current.static_chunk_mode;
+        s.static_chunk_frames = current.static_chunk_frames;
+        s.static_scene_cut_threshold = current.static_scene_cut_threshold;
+        s.static_switch_penalty = current.static_switch_penalty;
+        s.static_opacity_levels = current.static_opacity_levels;
+        s.static_color_refine = current.static_color_refine;
+        s.static_backfit = current.static_backfit;
         s
     }
 }
@@ -798,6 +984,27 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn uniform_brushes_are_squared_keeping_their_area() {
+        let settings = Settings { uniform_brushes: vec![false, true], ..Settings::default() };
+        let mut stretched: crate::types::CandidateParams = bytemuck::Zeroable::zeroed();
+        stretched.scale = 0.2;
+        stretched.scale_y = 0.8;
+        let mut free = stretched;
+        settings.keep_proportions(&mut free);
+        assert_eq!((free.scale, free.scale_y), (0.2, 0.8));
+        let mut round = crate::types::CandidateParams { shape_index: 1, ..stretched };
+        settings.keep_proportions(&mut round);
+        assert!((round.scale - 0.4).abs() < 1e-6 && round.scale == round.scale_y);
+        let narrow = Settings { max_aspect: 2.0, ..settings.clone() };
+        let mut capped = stretched;
+        narrow.keep_proportions(&mut capped);
+        assert!((capped.scale_y / capped.scale - 2.0).abs() < 1e-5);
+        assert!((capped.scale * capped.scale_y - 0.16).abs() < 1e-6);
+        // A settings file never carries the brushes.
+        assert!(!toml::to_string(&settings).unwrap().contains("uniform_brushes"));
+    }
 
     #[test]
     fn test_default_values() {
@@ -964,9 +1171,13 @@ mod tests {
         let tinted_acc = find_builtin_preset(BuiltinPresetId::TintedQuality).settings();
         assert!(mobs_fast.use_original_colors && mobs_fast.neural_proposals);
         assert!(mobs_acc.use_original_colors && !mobs_acc.neural_proposals);
+        assert_eq!(mobs_fast.interpolation_steps, 0);
+        assert_eq!(mobs_acc.interpolation_steps, 0);
         assert_eq!((mobs_fast.batch_size, mobs_fast.num_generations), (5000, 15));
         assert_eq!((mobs_acc.batch_size, mobs_acc.num_generations), (15000, 20));
         assert!(!tinted_fast.use_original_colors && !tinted_acc.use_original_colors);
+        assert_eq!(tinted_fast.interpolation_steps, 1);
+        assert_eq!(tinted_acc.interpolation_steps, 1);
         assert_eq!((tinted_fast.batch_size, tinted_fast.num_generations), (5000, 15));
         assert_eq!((tinted_acc.batch_size, tinted_acc.num_generations), (15000, 15));
     }

@@ -20,7 +20,7 @@ Neural dense multi-scale stroke proposal network (**MobPainter**) for TeekasFigu
 - `train_stage1.py` - Stage 1 Self-Supervised Synthetic Pretraining.
 - `train_stage2.py` - Stage 2 Teacher Distillation on real multi-domain images (+ optional synthetic replay).
 - `train_stage3.py` - Stage 3 End-to-End Differentiable Multi-Step Fine-Tuning (Straight-Through Gumbel-Softmax + analytical vanilla dyes + variety regularization + frozen Stage 2 anchor).
-- `export_onnx.py` - Exports `brush_encoder.onnx`, `mob_painter_dense.onnx` (reference) and `mob_painter_peaks.onnx` with `onnx.checker` and numerical parity check against PyTorch. The app loads `brush_encoder.onnx` + `mob_painter_peaks.onnx` (BT.709) and `brush_encoder_oklab.onnx` + `mob_painter_peaks_oklab.onnx` (OKLab).
+- `export_onnx.py` - Exports `brush_encoder.onnx`, `mob_painter_dense.onnx` (reference) and `mob_painter_peaks.onnx` with `onnx.checker` and numerical parity check against PyTorch. The app loads `brush_encoder_v3.onnx` + `mob_painter_peaks_v3.onnx` (11 input channels, both metrics) and falls back to `brush_encoder.onnx` + `mob_painter_peaks.onnx` (BT.709) or the `_oklab` pair; ship the Stage 2 export, Stage 3 makes the app worse.
 - `export_neuflow.py` - Exports NeuFlow v2 optical flow (https://github.com/neufieldrobotics/NeuFlow_v2, Apache-2.0, `neuflow_mixed.pth`) as `neuflow.onnx` for video keyframes: fixed `[1, 3, 272, 464]` input, fp16 weights with fp32 inputs and output (DirectML fuses the fp16 graph but not the fp32 one), checked against fp32 PyTorch. Needs a NeuFlow_v2 checkout and CUDA.
 - `tests/` - `test_model.py`, `test_wgsl_parity.py`, `test_stage23.py`.
 

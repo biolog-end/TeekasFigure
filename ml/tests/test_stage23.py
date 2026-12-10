@@ -21,7 +21,7 @@ from mobpainter.brushes import load_brush_set
 from mobpainter.compositor import build_proposal_input, composite_shape, pixel_error
 from mobpainter.config import DEFAULT_MOB_EXPORT_DIR, MobPainterConfig
 from mobpainter.model import MobPainter
-from mobpainter.shard_dataset import rotate_sample_90k
+from mobpainter.shard_dataset import AspectBucketBatchSampler, rotate_sample_90k
 from train_stage3 import TwoToneDyeSolver, select_peak_differentiable
 
 
@@ -134,7 +134,31 @@ def test_stage3_gradient_flow() -> None:
     )
 
 
+def test_val_sampler_interleaves_groups_and_aspects() -> None:
+    """Deterministic validation must alternate metrics and span aspect ratios without mixing groups."""
+    shapes = (
+        [(256, 448)] * 4 + [(320, 320)] * 4 + [(448, 256)] * 4
+        + [(256, 448)] * 4 + [(320, 320)] * 4 + [(448, 256)] * 4
+    )
+    groups = [False] * 12 + [True] * 12
+    sampler = AspectBucketBatchSampler(shapes, batch_size=2, shuffle=False, groups=groups)
+    batches = list(sampler)
+    assert len(batches) == 12
+    batch_groups = []
+    for b in batches:
+        gs = {groups[i] for i in b}
+        assert len(gs) == 1, f"Batch mixed groups: {b}"
+        batch_groups.append(gs.pop())
+    # First 6 batches must alternate BT.709 / OKLab and cover all 3 aspect ratios on each metric.
+    assert batch_groups[:6] == [False, True, False, True, False, True], f"Bad order: {batch_groups}"
+    bt_shapes = {shapes[b[0]] for b, g in zip(batches[:6], batch_groups[:6]) if not g}
+    ok_shapes = {shapes[b[0]] for b, g in zip(batches[:6], batch_groups[:6]) if g}
+    assert bt_shapes == {(256, 448), (320, 320), (448, 256)}
+    assert ok_shapes == {(256, 448), (320, 320), (448, 256)}
+
+
 if __name__ == "__main__":
     test_rotate_sample_90k_exact_parity()
     test_stage3_gradient_flow()
+    test_val_sampler_interleaves_groups_and_aspects()
     print("All Stage 2/3 tests passed!")

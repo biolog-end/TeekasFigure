@@ -4,6 +4,8 @@ mod app;
 mod bench_image;
 #[cfg(test)]
 mod bench_video;
+#[cfg(test)]
+mod teacher;
 mod error;
 mod gpu;
 mod io;

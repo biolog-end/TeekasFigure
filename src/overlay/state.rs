@@ -14,6 +14,21 @@ pub struct Notification {
     pub is_error: bool,
 }
 
+/// Live progress metadata when running in Static Screen video mode.
+#[derive(Clone, Debug)]
+pub struct StaticScreenStatus {
+    /// 1-based current chunk index.
+    pub chunk_index: u32,
+    /// Number of frames in the active chunk.
+    pub chunk_frames: u32,
+    /// Currently previewed frame inside the chunk (0-based).
+    pub preview_frame: u32,
+    /// Total opacity transitions across all shapes placed in the active chunk.
+    pub total_switches: u64,
+    /// Mean weighted per-frame error across the active chunk.
+    pub mean_error: f32,
+}
+
 /// Holds all state needed to render the egui statistics overlay.
 /// Updated each frame by the main loop and rendered via `render()`.
 #[derive(Clone)]
@@ -36,6 +51,8 @@ pub struct OverlayState {
     pub brushes: Vec<crate::io::brush_report::BrushRow>,
     /// Distinct brushes loaded; the panel keeps that many report rows.
     pub brush_kinds: usize,
+    /// Populated when running Static Screen video mode.
+    pub static_screen: Option<StaticScreenStatus>,
 }
 
 impl OverlayState {
@@ -51,6 +68,7 @@ impl OverlayState {
             language: Language::English,
             brushes: Vec::new(),
             brush_kinds: 0,
+            static_screen: None,
         }
     }
 
@@ -77,8 +95,45 @@ impl OverlayState {
                     .rounding(4.0)
                     .show(ui, |ui| {
                         let lang = self.language;
-                        // Show frame number only in video mode
-                        if self.is_video {
+                        // Show frame / chunk info in video mode
+                        if let Some(st) = &self.static_screen {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(130, 210, 255),
+                                format!(
+                                    "{} #{} ({} {})",
+                                    lang.t("Static Screen · Chunk", "Стат. экран · Блок"),
+                                    st.chunk_index,
+                                    st.chunk_frames,
+                                    lang.t("frames", "кадров"),
+                                ),
+                            );
+                            if st.chunk_frames > 0 {
+                                ui.colored_label(
+                                    egui::Color32::WHITE,
+                                    format!(
+                                        "{}: {} / {}",
+                                        lang.t("Preview frame", "Превью кадра"),
+                                        st.preview_frame + 1,
+                                        st.chunk_frames,
+                                    ),
+                                );
+                            }
+                            let avg_sw = if st.chunk_frames > 0 {
+                                st.total_switches as f64 / st.chunk_frames as f64
+                            } else {
+                                0.0
+                            };
+                            ui.colored_label(
+                                egui::Color32::WHITE,
+                                format!(
+                                    "{}: {} ({:.1}/{})",
+                                    lang.t("Switches", "Переключений"),
+                                    st.total_switches,
+                                    avg_sw,
+                                    lang.t("fr", "кадр"),
+                                ),
+                            );
+                        } else if self.is_video {
                             ui.colored_label(
                                 egui::Color32::WHITE,
                                 format!("{}: {}", lang.t("Frame", "Кадр"), self.frame_number),

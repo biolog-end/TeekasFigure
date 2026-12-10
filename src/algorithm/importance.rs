@@ -126,6 +126,22 @@ fn session(dir: &Path, model: &str, sizes: &[(&str, usize)]) -> Result<Session, 
 }
 
 /// Load any ONNX model using the shared DirectML/ONNX Runtime environment from `runtime_dir`.
+#[cfg(windows)]
+const ORT_LIBRARY: &str = "onnxruntime.dll";
+// Linux runs only the training-data tools, on rented NVIDIA machines.
+#[cfg(not(windows))]
+const ORT_LIBRARY: &str = "libonnxruntime.so";
+
+#[cfg(windows)]
+fn execution_provider() -> ep::ExecutionProviderDispatch {
+    ep::DirectML::default().build()
+}
+
+#[cfg(not(windows))]
+fn execution_provider() -> ep::ExecutionProviderDispatch {
+    ep::CUDA::default().build()
+}
+
 pub(crate) fn ort_session(
     runtime_dir: &Path,
     model_path: &Path,
@@ -142,8 +158,9 @@ pub(crate) fn ort_session(
                     .unwrap_or_else(|_| runtime_dir.to_path_buf())
             };
             // Without it ONNX Runtime may pick up an older DirectML from System32.
+            #[cfg(windows)]
             let _ = ort::util::preload_dylib(abs_dir.join("DirectML.dll"));
-            ort::init_from(abs_dir.join("onnxruntime.dll"))
+            ort::init_from(abs_dir.join(ORT_LIBRARY))
                 .map_err(text)?
                 .with_name("teekas_ort")
                 .build()
@@ -152,10 +169,20 @@ pub(crate) fn ort_session(
         .as_ref()?;
     let mut builder = Session::builder(environment)
         .map_err(text)?
-        .with_execution_providers([ep::DirectML::default().build()])
+        .with_execution_providers([execution_provider()])
         .map_err(text)?
         .with_memory_pattern(false)
         .map_err(text)?;
+    // On high-core Linux servers, ORT defaults intra_op threads to host physical cores per session;
+    // running multiple teacher workers with cached sessions then hits container pids.max.
+    #[cfg(not(windows))]
+    {
+        builder = builder
+            .with_intra_threads(2)
+            .map_err(text)?
+            .with_inter_threads(1)
+            .map_err(text)?;
+    }
     for &(name, size) in sizes {
         builder = builder.with_dimension_override(name, size as i64).map_err(text)?;
     }

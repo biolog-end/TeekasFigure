@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 pub enum BrowsePurpose {
     Media,
     Shapes,
+    ShapeFolder,
     Source,
     Destination,
     VideoFrames,
     MinecraftMobs,
+    SceneFolder,
 }
 
 pub type DialogResult = Result<Vec<PathBuf>, String>;
@@ -67,7 +69,11 @@ fn show(purpose: BrowsePurpose, folder: &Path, owner: usize, russian: bool) -> D
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let is_folder = matches!(
                 purpose,
-                BrowsePurpose::Source | BrowsePurpose::Destination | BrowsePurpose::MinecraftMobs
+                BrowsePurpose::ShapeFolder
+                    | BrowsePurpose::Source
+                    | BrowsePurpose::Destination
+                    | BrowsePurpose::MinecraftMobs
+                    | BrowsePurpose::SceneFolder
             );
             let options = FOS_FORCEFILESYSTEM
                 | FOS_PATHMUSTEXIST
@@ -80,10 +86,12 @@ fn show(purpose: BrowsePurpose, folder: &Path, owner: usize, russian: bool) -> D
                 };
             dialog.SetOptions(dialog.GetOptions()? | options)?;
             let title = match (purpose, russian) {
-                (BrowsePurpose::Media, true) => "Что собираем — выберите фото или видео",
-                (BrowsePurpose::Media, false) => "Target — choose images or videos",
-                (BrowsePurpose::Shapes, true) => "Из каких картинок — выберите фотографии",
-                (BrowsePurpose::Shapes, false) => "Building blocks — choose photos",
+                (BrowsePurpose::Media, true) => "Что собираем - выберите фото или видео",
+                (BrowsePurpose::Media, false) => "Target - choose images or videos",
+                (BrowsePurpose::Shapes, true) => "Из каких картинок - выберите фотографии",
+                (BrowsePurpose::Shapes, false) => "Building blocks - choose photos",
+                (BrowsePurpose::ShapeFolder, true) => "Выберите папку с картинками для набора",
+                (BrowsePurpose::ShapeFolder, false) => "Choose a folder of images for a set",
                 (BrowsePurpose::Source, true) => "Выберите папку исходных изображений",
                 (BrowsePurpose::Source, false) => "Choose the source folder",
                 (BrowsePurpose::Destination, true) => "Выберите папку для результата конвертации",
@@ -94,6 +102,8 @@ fn show(purpose: BrowsePurpose, folder: &Path, owner: usize, russian: bool) -> D
                 (BrowsePurpose::MinecraftMobs, false) => {
                     "Choose a mob export containing mob_mapping.json"
                 }
+                (BrowsePurpose::SceneFolder, true) => "Выберите папку сцены (со scene.json)",
+                (BrowsePurpose::SceneFolder, false) => "Choose a scene folder (with scene.json)",
             };
             dialog.SetTitle(&HSTRING::from(title))?;
             if !is_folder {

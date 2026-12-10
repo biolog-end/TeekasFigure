@@ -28,6 +28,24 @@ impl AlphaMask {
     }
 }
 
+/// From the second prune pass on, regrowth stops once a regrown shape improves
+/// the canvas by less than this share of its total error. Shapes that only
+/// cover each other's edges would otherwise hide and regrow every pass.
+pub const MIN_REGROWTH_GAIN: f64 = 0.0005;
+
+/// Score a regrown shape must beat in a later prune pass; `None` when the
+/// canvas cannot be read back.
+pub fn regrowth_floor(gpu: &crate::gpu::GpuContext, target: &[u8], settings: &crate::settings::Settings) -> Option<f32> {
+    let canvas = crate::io::output::read_canvas_image(gpu).ok()?;
+    let total = super::canvas_error::total_error(
+        canvas.as_raw(),
+        target,
+        settings.scoring_luma_weight(),
+        settings.oklab_scoring,
+    );
+    Some(-(MIN_REGROWTH_GAIN * total) as f32)
+}
+
 /// Build the per-shape alpha masks the scan needs.
 pub fn build_masks(layers: &[ShapeLayer], shape_resolution: u32) -> Vec<AlphaMask> {
     layers

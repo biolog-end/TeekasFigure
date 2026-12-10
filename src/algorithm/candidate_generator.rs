@@ -322,7 +322,7 @@ impl CandidateGenerator {
                     (0.0, 1.0, 1.0)
                 };
 
-            let candidate = CandidateParams {
+            let mut candidate = CandidateParams {
                 shape_index,
                 x,
                 y,
@@ -344,6 +344,7 @@ impl CandidateGenerator {
                 cover_layer: 0.0,
                 pattern_color: 0,
             };
+            self.settings.keep_proportions(&mut candidate);
             candidates.push(candidate);
         }
         self.recolor_all(&mut candidates);

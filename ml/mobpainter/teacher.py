@@ -516,11 +516,13 @@ class EvolutionaryTeacher:
         from .compositor import build_proposal_input
 
         _, _, H, W = canvas_rgb.shape
+        metric_input = rollout_model.cfg.metric_input
         x_in = build_proposal_input(
             target_rgb,
             canvas_rgb,
             luma_weight=self.cfg.luma_weight,
-            use_oklab=bool(getattr(rollout_model.cfg, "oklab_scoring", False)),
+            use_oklab=self.cfg.use_oklab if metric_input else rollout_model.cfg.oklab_scoring,
+            metric_plane=metric_input,
         )
         with torch.cuda.amp.autocast(enabled=(self.device.type == "cuda"), dtype=torch.bfloat16):
             gain, geom, query = rollout_model.canvas_net(x_in)
